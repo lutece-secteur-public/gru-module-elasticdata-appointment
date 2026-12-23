@@ -62,12 +62,14 @@ public class AppointmentDataSource extends AbstractDataSource
             @ConfigProperty( name = "elasticdata-appointment.appointmentDataSource.id" ) String strDataSourceId,
             @ConfigProperty( name = "elasticdata-appointment.appointmentDataSource.name" ) String strDataSourceName,
             @ConfigProperty( name = "elasticdata-appointment.appointmentDataSource.targetIndexName" ) String strDataSourceTargetIndexName,
-            @ConfigProperty( name = "elasticdata-appointment.appointmentDataSource.mappings" ) String strDataSourceMappings )
+            @ConfigProperty( name = "elasticdata-appointment.appointmentDataSource.mappings" ) String strDataSourceMappings,
+            @ConfigProperty( name = "elasticdata-appointment.appointmentDataSource.fullIndexingDaemon", defaultValue = "false" ) boolean bFullIndexingDaemon )
     {
         setId( strDataSourceId );
         setName( strDataSourceName );
         setTargetIndexName( strDataSourceTargetIndexName );
         setMappings( strDataSourceMappings );
+        setFullIndexingDaemon( bFullIndexingDaemon );
     }
 
     /**
