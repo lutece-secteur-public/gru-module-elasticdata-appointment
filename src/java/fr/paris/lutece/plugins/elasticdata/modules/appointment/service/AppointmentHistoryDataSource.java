@@ -61,12 +61,14 @@ public class AppointmentHistoryDataSource extends AbstractDataSource
             @ConfigProperty( name = "elasticdata-appointment.appointmentHistoryDataSource.id" ) String strDataSourceId,
             @ConfigProperty( name = "elasticdata-appointment.appointmentHistoryDataSource.name" ) String strDataSourceName,
             @ConfigProperty( name = "elasticdata-appointment.appointmentHistoryDataSource.targetIndexName" ) String strDataSourceTargetIndexName,
-            @ConfigProperty( name = "elasticdata-appointment.appointmentHistoryDataSource.mappings" ) String strDataSourceMappings )
+            @ConfigProperty( name = "elasticdata-appointment.appointmentHistoryDataSource.mappings" ) String strDataSourceMappings,
+            @ConfigProperty( name = "elasticdata-appointment.appointmentHistoryDataSource.fullIndexingDaemon", defaultValue = "false" ) boolean bFullIndexingDaemon )
     {
         setId( strDataSourceId );
         setName( strDataSourceName );
         setTargetIndexName( strDataSourceTargetIndexName );
         setMappings( strDataSourceMappings );
+        setFullIndexingDaemon( bFullIndexingDaemon );
     }
 
     @Override
