@@ -39,6 +39,7 @@ import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
@@ -47,6 +48,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.IntPredicate;
 import java.util.stream.Collectors;
 
 import fr.paris.lutece.plugins.appointment.business.category.Category;
@@ -76,6 +78,8 @@ public class IndexingSlotService
     // forms removed while their reindexing was running: their slots are deleted when that reindexing ends
     private static Set<Integer> _setFormToDelete = ConcurrentHashMap.newKeySet( );
     private static final int FORM_DELETION_ATTEMPTS = 2;
+    // tells whether a form still exists (replaced by a test double in the unit tests)
+    static IntPredicate _formExists = nIdForm -> FormService.findFormLightByPrimaryKey( nIdForm ) != null;
 
     private IndexingSlotService( )
     {
@@ -92,6 +96,11 @@ public class IndexingSlotService
      */
     public static void indexForm( DataSource dataSource, AppointmentFormDTO apptFormDTO )
     {
+        if ( apptFormDTO == null )
+        {
+            // the form has been removed since the event
+            return;
+        }
         AtomicBoolean bIndexIsRunning = getIndexRuningLock( apptFormDTO.getIdForm( ) );
         AtomicBoolean bIndexToLunch = getIndexToLunchLock( apptFormDTO.getIdForm( ) );
         bIndexToLunch.set( true );
@@ -116,9 +125,27 @@ public class IndexingSlotService
                 deletePendingSlots( dataSource, apptFormDTO.getIdForm( ) );
                 bIndexIsRunning.set( false );
                 processFormDeletion( dataSource, apptFormDTO.getIdForm( ) );
+                deleteSlotsOfRemovedForm( dataSource, apptFormDTO.getIdForm( ) );
             }
         }
 
+    }
+
+    /**
+     * Delete the slots of a form that no longer exists. Called after each write of slots: the form may have been removed, here or on another
+     * instance, between the reading of its slots and their writing, and its removal is then already processed.
+     *
+     * @param dataSource
+     *            the data source
+     * @param nIdForm
+     *            the form id
+     */
+    static void deleteSlotsOfRemovedForm( DataSource dataSource, int nIdForm )
+    {
+        if ( !_formExists.test( nIdForm ) )
+        {
+            deleteSlotsForm( dataSource, nIdForm );
+        }
     }
 
     /**
@@ -131,6 +158,11 @@ public class IndexingSlotService
      */
     public static void indexFormByDateRange( DataSource dataSource, AppointmentFormDTO apptFormDTO, LocalDate startingDate, LocalDate endingDate )
     {
+        if ( apptFormDTO == null )
+        {
+            // the form has been removed since the event
+            return;
+        }
         StringBuilder sbuilderLogs = new StringBuilder( );
         try
         {
@@ -152,6 +184,10 @@ public class IndexingSlotService
         catch( ElasticClientException e )
         {
             AppLogService.error( "Error during ElasticDataAppointmentListener reindexForm: {}", sbuilderLogs, e );
+        }
+        finally
+        {
+            deleteSlotsOfRemovedForm( dataSource, apptFormDTO.getIdForm( ) );
         }
     }
 
@@ -214,9 +250,7 @@ public class IndexingSlotService
 
         if ( _queueSlotToIndex.isEmpty( ) || _queueSlotToIndex.size( ) < _nBatchSize )
         {
-
-            DataSourceService.processIncrementalIndexing( dataSource, builAppointmentSlotDataObject( nIdresource ) );
-
+            indexListSlot( List.of( nIdresource ), dataSource );
         }
         else
         {
@@ -312,7 +346,6 @@ public class IndexingSlotService
     private static void indexListSlot( Queue<Integer> queueSlotToIndex, int nIdSlot, DataSource dataSource ) throws ElasticClientException
     {
 
-        StringBuilder builder = new StringBuilder( );
         List<Integer> listIdSlot = new ArrayList<>( );
         if ( !queueSlotToIndex.contains( nIdSlot ) )
             queueSlotToIndex.add( nIdSlot );
@@ -320,24 +353,37 @@ public class IndexingSlotService
         {
             listIdSlot.add( queueSlotToIndex.poll( ) );
         }
-        DataSourceService.processIncrementalIndexing( builder, dataSource, builAppointmentSlotDataObject( listIdSlot ) );
-        AppLogService.debug( builder.toString( ) );
+        indexListSlot( listIdSlot, dataSource );
     }
 
     /**
-     * build AppointmentSlotDataObject
-     * 
-     * @param nIslot
-     *            the slot id
-     * @return AppointmentSlotDataObject
+     * Index slots. The slots removed meanwhile, or whose form has been removed, are left out.
+     *
+     * @param listIdSlot
+     *            the ids of the slots
+     * @param dataSource
+     *            the data source
+     * @throws ElasticClientException
+     *             if the indexing fails
      */
-    private static AppointmentSlotDataObject builAppointmentSlotDataObject( int nIdSlot )
+    private static void indexListSlot( List<Integer> listIdSlot, DataSource dataSource ) throws ElasticClientException
     {
-        Slot slot = SlotService.findSlotById( nIdSlot );
-        AppointmentFormDTO apptFormdto = FormService.buildAppointmentFormWithoutReservationRule( slot.getIdForm( ) );
-        return new AppointmentSlotDataObject( apptFormdto, slot, AppointmentSlotUtil.INSTANCE_NAME,
-                CategoryHome.findByPrimaryKey( apptFormdto.getIdCategory( ) ) );
-
+        Set<Integer> setIdForm = new HashSet<>( );
+        List<DataObject> listObjects = builAppointmentSlotDataObject( listIdSlot, setIdForm );
+        if ( listObjects.isEmpty( ) )
+        {
+            return;
+        }
+        StringBuilder builder = new StringBuilder( );
+        try
+        {
+            DataSourceService.processIncrementalIndexing( builder, dataSource, listObjects );
+        }
+        finally
+        {
+            setIdForm.forEach( nIdForm -> deleteSlotsOfRemovedForm( dataSource, nIdForm ) );
+        }
+        AppLogService.debug( builder.toString( ) );
     }
 
     /**
@@ -345,9 +391,11 @@ public class IndexingSlotService
      * 
      * @param lisIdSlot
      *            the list of id slot
+     * @param setIdForm
+     *            filled with the ids of the forms of the slots
      * @return the list of AppointmentSlotDataObject
      */
-    private static List<DataObject> builAppointmentSlotDataObject( List<Integer> lisIdSlot )
+    private static List<DataObject> builAppointmentSlotDataObject( List<Integer> lisIdSlot, Set<Integer> setIdForm )
     {
 
         List<DataObject> collResult = new ArrayList<>( );
@@ -358,12 +406,14 @@ public class IndexingSlotService
         {
 
             Slot slot = SlotService.findSlotById( nIdSlot );
-            AppointmentFormDTO appointmentForm = mapForm.get( slot.getIdForm( ) );
-            if ( appointmentForm == null )
+            if ( slot == null )
             {
-
-                appointmentForm = FormService.buildAppointmentFormWithoutReservationRule( slot.getIdForm( ) );
-                mapForm.put( appointmentForm.getIdForm( ), appointmentForm );
+                continue;
+            }
+            AppointmentFormDTO appointmentForm = mapForm.computeIfAbsent( slot.getIdForm( ), FormService::buildAppointmentFormWithoutReservationRule );
+            if ( appointmentForm != null )
+            {
+                setIdForm.add( slot.getIdForm( ) );
                 collResult.add( new AppointmentSlotDataObject( appointmentForm, slot, AppointmentSlotUtil.INSTANCE_NAME,
                         mapCategory.get( appointmentForm.getIdCategory( ) ) ) );
             }

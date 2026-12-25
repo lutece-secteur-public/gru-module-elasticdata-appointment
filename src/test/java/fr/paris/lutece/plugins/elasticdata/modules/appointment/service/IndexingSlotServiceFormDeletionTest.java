@@ -38,8 +38,10 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.IntPredicate;
 
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import fr.paris.lutece.plugins.appointment.web.dto.AppointmentFormDTO;
@@ -53,6 +55,7 @@ public class IndexingSlotServiceFormDeletionTest
 {
     private static final int ID_FORM = 7;
     private final IndexingSlotService.FormSlotsIndex _defaultIndex = IndexingSlotService._formSlotsIndex;
+    private final IntPredicate _defaultFormExists = IndexingSlotService._formExists;
 
     /**
      * Test double: records the writes and the deletions of the slots of a form instead of calling Elastic
@@ -92,9 +95,16 @@ public class IndexingSlotServiceFormDeletionTest
         }
     }
 
+    @BeforeEach
+    public void initForms( )
+    {
+        IndexingSlotService._formExists = nIdForm -> true;
+    }
+
     @AfterEach
     public void restoreIndex( )
     {
+        IndexingSlotService._formExists = _defaultFormExists;
         IndexingSlotService._formSlotsIndex = _defaultIndex;
     }
 
@@ -119,6 +129,36 @@ public class IndexingSlotServiceFormDeletionTest
         IndexingSlotService.indexForm( null, form( ) );
 
         assertEquals( "slots-delete:" + ID_FORM, index.lastOperation( ), "operations: " + index._listOperations );
+    }
+
+    /**
+     * The removal of the form is already processed when a reindexing that read the form before it writes the slots: they are deleted again
+     */
+    @Test
+    public void testSlotsWrittenAfterTheRemovalAreDeleted( )
+    {
+        RecordingIndex index = new RecordingIndex( );
+        IndexingSlotService._formSlotsIndex = index;
+        IndexingSlotService._formExists = nIdForm -> false;
+        IndexingSlotService.deleteSlotsForm( null, ID_FORM );
+
+        IndexingSlotService.indexForm( null, form( ) );
+
+        assertEquals( List.of( "slots-delete:" + ID_FORM, "slots-write:" + ID_FORM, "slots-delete:" + ID_FORM ), index._listOperations );
+    }
+
+    /**
+     * The form is removed between the event and its processing: nothing is indexed, nothing is thrown
+     */
+    @Test
+    public void testRemovedFormIsNotIndexed( )
+    {
+        RecordingIndex index = new RecordingIndex( );
+        IndexingSlotService._formSlotsIndex = index;
+
+        assertDoesNotThrow( ( ) -> IndexingSlotService.indexForm( null, null ) );
+
+        assertEquals( List.of( ), index._listOperations );
     }
 
     /**
