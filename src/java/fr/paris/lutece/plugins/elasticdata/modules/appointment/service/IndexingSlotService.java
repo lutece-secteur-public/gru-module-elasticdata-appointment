@@ -51,6 +51,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.IntPredicate;
 import java.util.stream.Collectors;
 
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+
 import fr.paris.lutece.plugins.appointment.business.category.Category;
 import fr.paris.lutece.plugins.appointment.business.category.CategoryHome;
 import fr.paris.lutece.plugins.appointment.business.slot.Slot;
@@ -63,11 +66,12 @@ import fr.paris.lutece.plugins.elasticdata.business.DataSource;
 import fr.paris.lutece.plugins.elasticdata.modules.appointment.business.AppointmentSlotDataObject;
 import fr.paris.lutece.plugins.elasticdata.service.DataSourceService;
 import fr.paris.lutece.plugins.libraryelastic.util.ElasticClientException;
-import fr.paris.lutece.portal.service.util.AppLogService;
+import fr.paris.lutece.portal.service.util.RepeatedErrorLog;
 
 public class IndexingSlotService
 {
 
+    private static final Logger LOGGER = LogManager.getLogger( );
     private static final int _nBatchSize = 100;
     private static ConcurrentMap<Integer, AtomicBoolean> _lockIndexerIsRuning = new ConcurrentHashMap<>( );
     private static ConcurrentMap<Integer, AtomicBoolean> _lockIndexToLunch = new ConcurrentHashMap<>( );
@@ -112,12 +116,13 @@ public class IndexingSlotService
                 while ( bIndexToLunch.compareAndSet( true, false ) )
                 {
                     _formSlotsIndex.reindex( dataSource, apptFormDTO, sbuilderLogs );
+                    AppointmentIndexLog.answered( );
                 }
 
             }
             catch( ElasticClientException e )
             {
-                AppLogService.error( "Error during ElasticDataAppointmentListener reindexForm: {}", sbuilderLogs, e );
+                AppointmentIndexLog.failed( "slots of the form " + apptFormDTO.getIdForm( ), e );
             }
             finally
             {
@@ -180,10 +185,11 @@ public class IndexingSlotService
                     Timestamp.valueOf( startingDate.atStartOfDay( ) ).getTime( ), Timestamp.valueOf( endingDate.atTime( LocalTime.MAX ) ).getTime( ) );
             replaceDocuments( ( ) -> DataSourceService.deleteByQuery( dataSource, strQuery ),
                     ( ) -> DataSourceService.processIncrementalIndexing( sbuilderLogs, dataSource, collResult ) );
+            AppointmentIndexLog.answered( );
         }
         catch( ElasticClientException e )
         {
-            AppLogService.error( "Error during ElasticDataAppointmentListener reindexForm: {}", sbuilderLogs, e );
+            AppointmentIndexLog.failed( "slots of the form " + apptFormDTO.getIdForm( ) + " from " + startingDate + " to " + endingDate, e );
         }
         finally
         {
@@ -203,9 +209,9 @@ public class IndexingSlotService
     {
         if ( _bIndexIsRunning.compareAndSet( false, true ) )
         {
+            Integer nIdresource = nIdSlot;
             try
             {
-                Integer nIdresource = nIdSlot;
                 do
                 {
 
@@ -217,7 +223,7 @@ public class IndexingSlotService
             }
             catch( ElasticClientException e )
             {
-                AppLogService.error( "Error during ElasticDataAppointmentListener reindexSlot: {}", e.getMessage( ), e );
+                AppointmentIndexLog.failed( "slot " + nIdresource, e );
             }
             finally
             {
@@ -318,13 +324,14 @@ public class IndexingSlotService
                 try
                 {
                     _formSlotsIndex.deleteSlots( dataSource, nIdForm );
+                    AppointmentIndexLog.answered( );
                     return;
                 }
                 catch( ElasticClientException e )
                 {
                     if ( nAttempt == FORM_DELETION_ATTEMPTS )
                     {
-                        AppLogService.error( "Error during ElasticDataAppointmentListener remove Form: {}", e.getMessage( ), e );
+                        AppointmentIndexLog.removalFailed( "slots of the form " + nIdForm, e );
                     }
                 }
             }
@@ -378,12 +385,13 @@ public class IndexingSlotService
         try
         {
             DataSourceService.processIncrementalIndexing( builder, dataSource, listObjects );
+            AppointmentIndexLog.answered( );
         }
         finally
         {
             setIdForm.forEach( nIdForm -> deleteSlotsOfRemovedForm( dataSource, nIdForm ) );
         }
-        AppLogService.debug( builder.toString( ) );
+        LOGGER.debug( builder );
     }
 
     /**
@@ -466,16 +474,22 @@ public class IndexingSlotService
      */
     static void replaceDocuments( ElasticCall delete, ElasticCall insert ) throws ElasticClientException
     {
+        ElasticClientException deletionFailure = null;
         try
         {
             delete.run( );
         }
         catch( ElasticClientException e )
         {
-            AppLogService.info( "ElasticDataAppointment: the documents of the form could not all be deleted before its reindexing, the slots are indexed anyway: {}",
-                    e.getMessage( ) );
+            deletionFailure = e;
         }
         insert.run( );
+        if ( deletionFailure != null )
+        {
+            // written after the indexing only: during an outage the indexing fails too and its failure is the one to write
+            LOGGER.info( "The documents of a form could not all be deleted before its reindexing, the slots are indexed anyway ({})",
+                    RepeatedErrorLog.describe( deletionFailure ) );
+        }
     }
 
     /**

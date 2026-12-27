@@ -49,6 +49,8 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 
 import org.apache.commons.collections.CollectionUtils;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 import fr.paris.lutece.plugins.appointment.business.appointment.Appointment;
 import fr.paris.lutece.plugins.appointment.business.category.Category;
 import fr.paris.lutece.plugins.appointment.business.category.CategoryHome;
@@ -73,7 +75,6 @@ import fr.paris.lutece.plugins.workflowcore.business.state.StateFilter;
 import fr.paris.lutece.plugins.workflowcore.service.resource.IResourceHistoryService;
 import fr.paris.lutece.plugins.workflowcore.service.resource.IResourceWorkflowService;
 import fr.paris.lutece.plugins.workflowcore.service.state.IStateService;
-import fr.paris.lutece.portal.service.util.AppLogService;
 import fr.paris.lutece.util.ReferenceItem;
 
 @ApplicationScoped
@@ -93,6 +94,7 @@ public class IndexingAppointmentService
     private static Queue<Integer> _queueAppointmentHistoryToIndex = new ConcurrentLinkedQueue<>( );
     private static Queue<Integer> _queueAppointmentHistoryToDelete = new ConcurrentLinkedQueue<>( );
     private static final int HISTORY_DELETION_ATTEMPTS = 2;
+    private static final Logger LOGGER = LogManager.getLogger( );
 
     private static final int _nBatchSize = 100;
 
@@ -111,19 +113,20 @@ public class IndexingAppointmentService
     {
         if ( _bIndexHistoryIsRunning.compareAndSet( false, true ) )
         {
+            Integer nIdresource = nIdAppointment;
             try
             {
-                Integer nIdresource = nIdAppointment;
                 do
                 {
                     indexingAppointmentStateAndHistory( appointmentDataSource, appointmentHistoryDataSource, nIdresource );
+                    AppointmentIndexLog.answered( );
                     nIdresource = _queueAppointmentHistoryToIndex.poll( );
                 }
                 while ( nIdresource != null );
             }
             catch( ElasticClientException e )
             {
-                AppLogService.error( "Error during ElasticDataAppointmentListener update partial appointment: {}", e.getMessage( ), e );
+                AppointmentIndexLog.failed( "state and history of the appointment " + nIdresource, e );
             }
             finally
             {
@@ -156,19 +159,20 @@ public class IndexingAppointmentService
     {
         if ( _bIndexAppointmentIsRunning.compareAndSet( false, true ) )
         {
+            Integer nIdresource = nIdAppointment;
             try
             {
-                Integer nIdresource = nIdAppointment;
                 do
                 {
                     indexingAppointment( appointmentDataSource, nIdresource );
+                    AppointmentIndexLog.answered( );
                     nIdresource = _queueAppointmentToIndex.poll( );
                 }
                 while ( nIdresource != null );
             }
             catch( ElasticClientException e )
             {
-                AppLogService.error( "Error during ElasticDataAppointmentListener reindexSlot: {}", e.getMessage( ), e );
+                AppointmentIndexLog.failed( "appointment " + nIdresource, e );
             }
             finally
             {
@@ -205,10 +209,11 @@ public class IndexingAppointmentService
         try
         {
             deleteAppointmentDocument( appointmentDataSource, nIdAppointment );
+            AppointmentIndexLog.answered( );
         }
         catch( ElasticClientException e )
         {
-            AppLogService.error( "Error during ElasticDataAppointmentListener remove appointment: {}", e.getMessage( ), e );
+            AppointmentIndexLog.removalFailed( "appointment " + nIdAppointment, e );
         }
         // a removed appointment is no longer reindexed
         _queueAppointmentHistoryToIndex.remove( nIdAppointment );
@@ -258,13 +263,14 @@ public class IndexingAppointmentService
                 try
                 {
                     deleteHistoryDocuments( appointmentHistoryDataSource, nIdAppointment );
+                    AppointmentIndexLog.answered( );
                     break;
                 }
                 catch( ElasticClientException e )
                 {
                     if ( nAttempt == HISTORY_DELETION_ATTEMPTS )
                     {
-                        AppLogService.error( "Error during ElasticDataAppointmentListener remove appointment: {}", e.getMessage( ), e );
+                        AppointmentIndexLog.removalFailed( "history of the appointment " + nIdAppointment, e );
                     }
                 }
             }
@@ -515,7 +521,7 @@ public class IndexingAppointmentService
             listIdappointment.add( queueApptToIndex.poll( ) );
         }
         DataSourceService.processIncrementalIndexing( builder, appointmentDataSource, buildDataObjects( listIdappointment ) );
-        AppLogService.debug( builder.toString( ) );
+        LOGGER.debug( builder );
     }
 
     /**
@@ -604,7 +610,7 @@ public class IndexingAppointmentService
         }
         DataSourceService.processIncrementalIndexing( builder, appointmentDataSource, buildDataObjects( listIdappointment ) );
         DataSourceService.processIncrementalIndexing( builder, appointmentHistoryDataSource, buildHistoryWfDataObjects( listIdappointment ) );
-        AppLogService.debug( builder.toString( ) );
+        LOGGER.debug( builder );
     }
 
     /**
