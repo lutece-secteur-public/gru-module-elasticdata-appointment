@@ -42,6 +42,7 @@ import java.net.ConnectException;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 
+import fr.paris.lutece.plugins.elasticdata.modules.appointment.service.AppointmentIndexLog.Operation;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LogEvent;
@@ -69,7 +70,11 @@ public class AppointmentIndexLogTest
     @BeforeEach
     void startCapture( )
     {
-        AppointmentIndexLog.answered( );
+        for ( Operation operation : Operation.values( ) )
+        {
+            AppointmentIndexLog.answered( operation );
+        }
+
         _logger = (org.apache.logging.log4j.core.Logger) LogManager.getLogger( AppointmentIndexLog.class );
         _appender = new AbstractAppender( "AppointmentIndexLogTest", null, null, true, Property.EMPTY_ARRAY )
         {
@@ -91,7 +96,11 @@ public class AppointmentIndexLogTest
         _logger.removeAppender( _appender );
         _logger.setLevel( _previousLevel );
         _appender.stop( );
-        AppointmentIndexLog.answered( );
+
+        for ( Operation operation : Operation.values( ) )
+        {
+            AppointmentIndexLog.answered( operation );
+        }
     }
 
     /**
@@ -100,14 +109,14 @@ public class AppointmentIndexLogTest
     @Test
     void testOutageThenReturn( )
     {
-        AppointmentIndexLog.failed( "slot 1", new ElasticClientException( CANARY, new ConnectException( CANARY ) ) );
-        AppointmentIndexLog.failed( "slot 2", new ElasticClientException( CANARY, new ConnectException( CANARY ) ) );
+        AppointmentIndexLog.failed( Operation.APPOINTMENT_WRITE, "slot 1", new ElasticClientException( CANARY, new ConnectException( CANARY ) ) );
+        AppointmentIndexLog.failed( Operation.APPOINTMENT_WRITE, "slot 2", new ElasticClientException( CANARY, new ConnectException( CANARY ) ) );
         assertEquals( 1, _listEvents.size( ) );
         assertLine( 0, Level.ERROR, "Elasticsearch cannot be reached" );
         assertLine( 0, Level.ERROR, "full indexing" );
 
-        AppointmentIndexLog.answered( );
-        AppointmentIndexLog.answered( );
+        AppointmentIndexLog.answered( Operation.APPOINTMENT_WRITE );
+        AppointmentIndexLog.answered( Operation.APPOINTMENT_WRITE );
         assertEquals( 2, _listEvents.size( ) );
         assertLine( 1, Level.WARN, "answers again after 2 failed write(s)" );
         assertLine( 1, Level.WARN, "full indexing" );
@@ -119,8 +128,8 @@ public class AppointmentIndexLogTest
     @Test
     void testEachFailedRemovalIsNamed( )
     {
-        AppointmentIndexLog.removalFailed( "appointment 1", new ElasticClientException( CANARY, new ConnectException( CANARY ) ) );
-        AppointmentIndexLog.removalFailed( "appointment 2", new ElasticClientException( CANARY, new ConnectException( CANARY ) ) );
+        AppointmentIndexLog.removalFailed( Operation.APPOINTMENT_REMOVAL, "appointment 1", new ElasticClientException( CANARY, new ConnectException( CANARY ) ) );
+        AppointmentIndexLog.removalFailed( Operation.APPOINTMENT_REMOVAL, "appointment 2", new ElasticClientException( CANARY, new ConnectException( CANARY ) ) );
         assertEquals( 3, _listEvents.size( ) );
         assertLine( 0, Level.ERROR, "cannot be reached" );
         assertLine( 1, Level.WARN, "appointment 1" );
@@ -135,11 +144,11 @@ public class AppointmentIndexLogTest
     {
         for ( int i = 0; i < 3; i++ )
         {
-            AppointmentIndexLog.failed( "slot 1", new ElasticClientException( CANARY, new InvalidResponseStatus( CANARY, 401, CANARY, null ) ) );
-            AppointmentIndexLog.failed( "slot 1", new ElasticClientException( CANARY, new InvalidResponseStatus( CANARY, 404, CANARY, null ) ) );
+            AppointmentIndexLog.failed( Operation.APPOINTMENT_WRITE, "slot 1", new ElasticClientException( CANARY, new InvalidResponseStatus( CANARY, 401, CANARY, null ) ) );
+            AppointmentIndexLog.failed( Operation.APPOINTMENT_WRITE, "slot 1", new ElasticClientException( CANARY, new InvalidResponseStatus( CANARY, 404, CANARY, null ) ) );
         }
 
-        AppointmentIndexLog.failed( "slot 1", new ElasticClientException( CANARY, new InvalidResponseStatus( CANARY, 503, CANARY, null ) ) );
+        AppointmentIndexLog.failed( Operation.APPOINTMENT_WRITE, "slot 1", new ElasticClientException( CANARY, new InvalidResponseStatus( CANARY, 503, CANARY, null ) ) );
         assertEquals( 3, _listEvents.size( ) );
         assertLine( 0, Level.ERROR, "refused a write (status 401)" );
         assertLine( 1, Level.ERROR, "refused a write (status 404)" );
@@ -152,12 +161,28 @@ public class AppointmentIndexLogTest
     @Test
     void testOtherErrorIsWrittenEachTime( )
     {
-        AppointmentIndexLog.failed( "slot 1", new ElasticClientException( CANARY, null ) );
-        AppointmentIndexLog.failed( "slot 2", new ElasticClientException( CANARY, null ) );
+        AppointmentIndexLog.failed( Operation.APPOINTMENT_WRITE, "slot 1", new ElasticClientException( CANARY, null ) );
+        AppointmentIndexLog.failed( Operation.APPOINTMENT_WRITE, "slot 2", new ElasticClientException( CANARY, null ) );
         assertEquals( 2, _listEvents.size( ) );
         assertLine( 1, Level.ERROR, "slot 2" );
     }
 
+
+    /**
+     * The success of an operation does not end the refusals of another one
+     */
+    @Test
+    void testRefusalLastsUntilItsOperationSucceeds( )
+    {
+        AppointmentIndexLog.failed( Operation.APPOINTMENT_WRITE, "document 1", new ElasticClientException( CANARY, new InvalidResponseStatus( CANARY, 401, CANARY, null ) ) );
+        AppointmentIndexLog.answered( Operation.APPOINTMENT_REMOVAL );
+        AppointmentIndexLog.failed( Operation.APPOINTMENT_WRITE, "document 2", new ElasticClientException( CANARY, new InvalidResponseStatus( CANARY, 401, CANARY, null ) ) );
+        assertEquals( 1, _listEvents.size( ) );
+
+        AppointmentIndexLog.answered( Operation.APPOINTMENT_WRITE );
+        assertEquals( 2, _listEvents.size( ) );
+        assertLine( 1, Level.WARN, "after 2 failed write(s)" );
+    }
 
     private void assertLine( int nIndex, Level level, String strFragment )
     {

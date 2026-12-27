@@ -33,6 +33,7 @@
  */
 package fr.paris.lutece.plugins.elasticdata.modules.appointment.service;
 
+import fr.paris.lutece.plugins.elasticdata.modules.appointment.service.AppointmentIndexLog.Operation;
 import java.sql.Timestamp;
 import java.time.LocalDate;
 import java.time.LocalTime;
@@ -116,13 +117,13 @@ public class IndexingSlotService
                 while ( bIndexToLunch.compareAndSet( true, false ) )
                 {
                     _formSlotsIndex.reindex( dataSource, apptFormDTO, sbuilderLogs );
-                    AppointmentIndexLog.answered( );
+                    AppointmentIndexLog.answered( Operation.SLOT_WRITE );
                 }
 
             }
             catch( ElasticClientException e )
             {
-                AppointmentIndexLog.failed( "slots of the form " + apptFormDTO.getIdForm( ), e );
+                AppointmentIndexLog.failed( Operation.SLOT_WRITE, "slots of the form " + apptFormDTO.getIdForm( ), e );
             }
             finally
             {
@@ -185,11 +186,11 @@ public class IndexingSlotService
                     Timestamp.valueOf( startingDate.atStartOfDay( ) ).getTime( ), Timestamp.valueOf( endingDate.atTime( LocalTime.MAX ) ).getTime( ) );
             replaceDocuments( ( ) -> DataSourceService.deleteByQuery( dataSource, strQuery ),
                     ( ) -> DataSourceService.processIncrementalIndexing( sbuilderLogs, dataSource, collResult ) );
-            AppointmentIndexLog.answered( );
+            AppointmentIndexLog.answered( Operation.SLOT_WRITE );
         }
         catch( ElasticClientException e )
         {
-            AppointmentIndexLog.failed( "slots of the form " + apptFormDTO.getIdForm( ) + " from " + startingDate + " to " + endingDate, e );
+            AppointmentIndexLog.failed( Operation.SLOT_WRITE, "slots of the form " + apptFormDTO.getIdForm( ) + " from " + startingDate + " to " + endingDate, e );
         }
         finally
         {
@@ -223,7 +224,7 @@ public class IndexingSlotService
             }
             catch( ElasticClientException e )
             {
-                AppointmentIndexLog.failed( "slot " + nIdresource, e );
+                AppointmentIndexLog.failed( Operation.SLOT_WRITE, "slot " + nIdresource, e );
             }
             finally
             {
@@ -324,14 +325,14 @@ public class IndexingSlotService
                 try
                 {
                     _formSlotsIndex.deleteSlots( dataSource, nIdForm );
-                    AppointmentIndexLog.answered( );
+                    AppointmentIndexLog.answered( Operation.SLOT_REMOVAL );
                     return;
                 }
                 catch( ElasticClientException e )
                 {
                     if ( nAttempt == FORM_DELETION_ATTEMPTS )
                     {
-                        AppointmentIndexLog.removalFailed( "slots of the form " + nIdForm, e );
+                        AppointmentIndexLog.removalFailed( Operation.SLOT_REMOVAL, "slots of the form " + nIdForm, e );
                     }
                 }
             }
@@ -385,7 +386,7 @@ public class IndexingSlotService
         try
         {
             DataSourceService.processIncrementalIndexing( builder, dataSource, listObjects );
-            AppointmentIndexLog.answered( );
+            AppointmentIndexLog.answered( Operation.SLOT_WRITE );
         }
         finally
         {

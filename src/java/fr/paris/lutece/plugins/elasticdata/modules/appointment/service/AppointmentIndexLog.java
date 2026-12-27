@@ -34,6 +34,7 @@
 package fr.paris.lutece.plugins.elasticdata.modules.appointment.service;
 
 import java.io.IOException;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -58,8 +59,14 @@ final class AppointmentIndexLog
     private static final String REPAIR = "run a full indexing with reset";
     private static final Set<Integer> GATEWAY_STATUS = Set.of( 502, 503, 504 );
 
-    /** The keys of the conditions that last */
-    private static final Set<String> CURRENT_KEYS = ConcurrentHashMap.newKeySet( );
+    /** The operations: a refusal lasts until the same operation succeeds */
+    enum Operation
+    {
+        SLOT_WRITE, SLOT_REMOVAL, APPOINTMENT_WRITE, APPOINTMENT_REMOVAL, HISTORY_WRITE, HISTORY_REMOVAL
+    }
+
+    /** The keys of the refusals that last, for each operation */
+    private static final Map<Operation, Set<String>> CURRENT_REFUSALS = new ConcurrentHashMap<>( );
 
     /** Private constructor */
     private AppointmentIndexLog( )
@@ -69,12 +76,14 @@ final class AppointmentIndexLog
     /**
      * Logs a failed write
      *
+     * @param operation
+     *            the operation
      * @param strWhat
      *            what is not written, with its identifier
      * @param e
      *            the failure
      */
-    static void failed( String strWhat, ElasticClientException e )
+    static void failed( Operation operation, String strWhat, ElasticClientException e )
     {
         InvalidResponseStatus refusal = ExceptionUtils.throwableOfType( e, InvalidResponseStatus.class );
         int nStatus = refusal == null ? 0 : refusal.getResponseStatus( );
@@ -83,13 +92,15 @@ final class AppointmentIndexLog
 
         if ( GATEWAY_STATUS.contains( nStatus ) || ( nStatus == 0 && ExceptionUtils.indexOfType( e, IOException.class ) >= 0 ) )
         {
-            repeated( KEY_OUTAGE, "Elasticsearch cannot be reached (" + strReason + ") : " + strWhat
+            REPEATED_ERRORS.errorWithoutException( KEY_OUTAGE, "Elasticsearch cannot be reached (" + strReason + ") : " + strWhat
                     + " not updated in the index. The changes made during the outage are not indexed again: once it answers, " + REPAIR + ".", e );
         }
         else
             if ( nStatus > 0 )
             {
-                repeated( KEY_REFUSED + nStatus, "Elasticsearch refused a write (" + strReason + ") : " + strWhat
+                String strKey = KEY_REFUSED + operation + "." + nStatus;
+                CURRENT_REFUSALS.computeIfAbsent( operation, key -> ConcurrentHashMap.newKeySet( ) ).add( strKey );
+                REPEATED_ERRORS.errorWithoutException( strKey, "Elasticsearch refused a write (" + strReason + ") : " + strWhat
                         + " not updated in the index. Check the URL, the account and the index, then " + REPAIR + ".", e );
             }
             else
@@ -101,41 +112,38 @@ final class AppointmentIndexLog
     /**
      * Logs a failed removal: the document stays searchable, so each one is named
      *
+     * @param operation
+     *            the operation
      * @param strWhat
      *            what is not removed, with its identifier
      * @param e
      *            the failure
      */
-    static void removalFailed( String strWhat, ElasticClientException e )
+    static void removalFailed( Operation operation, String strWhat, ElasticClientException e )
     {
-        failed( strWhat, e );
+        failed( operation, strWhat, e );
         LOGGER.warn( "Removed but still in the Elasticsearch index: {}. To take it off, {}.", strWhat, REPAIR );
     }
 
     /**
-     * Tells that Elasticsearch did a write: the outage and the refusals are over
+     * Tells that Elasticsearch did an operation: the outage is over, and the refusals of this operation
+     *
+     * @param operation
+     *            the operation
      */
-    static void answered( )
+    static void answered( Operation operation )
     {
-        long lCount = 0;
+        long lCount = REPEATED_ERRORS.end( KEY_OUTAGE );
+        Set<String> setKeys = CURRENT_REFUSALS.remove( operation );
 
-        for ( String strKey : CURRENT_KEYS )
+        if ( setKeys != null )
         {
-            if ( CURRENT_KEYS.remove( strKey ) )
-            {
-                lCount += REPEATED_ERRORS.end( strKey );
-            }
+            lCount += setKeys.stream( ).mapToLong( REPEATED_ERRORS::end ).sum( );
         }
 
         if ( lCount > 0 )
         {
             LOGGER.warn( "Elasticsearch answers again after {} failed write(s) on this instance. The appointment index is not up to date: {}.", lCount, REPAIR );
         }
-    }
-
-    private static void repeated( String strKey, String strMessage, ElasticClientException e )
-    {
-        CURRENT_KEYS.add( strKey );
-        REPEATED_ERRORS.errorWithoutException( strKey, strMessage, e );
     }
 }

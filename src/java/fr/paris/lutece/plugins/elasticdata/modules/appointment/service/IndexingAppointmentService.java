@@ -33,6 +33,7 @@
  */
 package fr.paris.lutece.plugins.elasticdata.modules.appointment.service;
 
+import fr.paris.lutece.plugins.elasticdata.modules.appointment.service.AppointmentIndexLog.Operation;
 import java.sql.Timestamp;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -119,14 +120,14 @@ public class IndexingAppointmentService
                 do
                 {
                     indexingAppointmentStateAndHistory( appointmentDataSource, appointmentHistoryDataSource, nIdresource );
-                    AppointmentIndexLog.answered( );
+                    AppointmentIndexLog.answered( Operation.HISTORY_WRITE );
                     nIdresource = _queueAppointmentHistoryToIndex.poll( );
                 }
                 while ( nIdresource != null );
             }
             catch( ElasticClientException e )
             {
-                AppointmentIndexLog.failed( "state and history of the appointment " + nIdresource, e );
+                AppointmentIndexLog.failed( Operation.HISTORY_WRITE, "state and history of the appointment " + nIdresource, e );
             }
             finally
             {
@@ -165,14 +166,14 @@ public class IndexingAppointmentService
                 do
                 {
                     indexingAppointment( appointmentDataSource, nIdresource );
-                    AppointmentIndexLog.answered( );
+                    AppointmentIndexLog.answered( Operation.APPOINTMENT_WRITE );
                     nIdresource = _queueAppointmentToIndex.poll( );
                 }
                 while ( nIdresource != null );
             }
             catch( ElasticClientException e )
             {
-                AppointmentIndexLog.failed( "appointment " + nIdresource, e );
+                AppointmentIndexLog.failed( Operation.APPOINTMENT_WRITE, "appointment " + nIdresource, e );
             }
             finally
             {
@@ -209,11 +210,11 @@ public class IndexingAppointmentService
         try
         {
             deleteAppointmentDocument( appointmentDataSource, nIdAppointment );
-            AppointmentIndexLog.answered( );
+            AppointmentIndexLog.answered( Operation.APPOINTMENT_REMOVAL );
         }
         catch( ElasticClientException e )
         {
-            AppointmentIndexLog.removalFailed( "appointment " + nIdAppointment, e );
+            AppointmentIndexLog.removalFailed( Operation.APPOINTMENT_REMOVAL, "appointment " + nIdAppointment, e );
         }
         // a removed appointment is no longer reindexed
         _queueAppointmentHistoryToIndex.remove( nIdAppointment );
@@ -263,14 +264,14 @@ public class IndexingAppointmentService
                 try
                 {
                     deleteHistoryDocuments( appointmentHistoryDataSource, nIdAppointment );
-                    AppointmentIndexLog.answered( );
+                    AppointmentIndexLog.answered( Operation.HISTORY_REMOVAL );
                     break;
                 }
                 catch( ElasticClientException e )
                 {
                     if ( nAttempt == HISTORY_DELETION_ATTEMPTS )
                     {
-                        AppointmentIndexLog.removalFailed( "history of the appointment " + nIdAppointment, e );
+                        AppointmentIndexLog.removalFailed( Operation.HISTORY_REMOVAL, "history of the appointment " + nIdAppointment, e );
                     }
                 }
             }
