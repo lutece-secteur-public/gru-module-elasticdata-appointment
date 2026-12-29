@@ -59,7 +59,7 @@ public class IndexingSlotServiceReplaceDocumentsTest
     {
         AtomicInteger nInserts = new AtomicInteger( );
 
-        assertDoesNotThrow( ( ) -> IndexingSlotService.replaceDocuments( ( ) -> {
+        assertDoesNotThrow( ( ) -> IndexingSlotService.replaceDocuments( 1, ( ) -> {
             throw new ElasticClientException( CONFLICT_MESSAGE, null );
         }, nInserts::incrementAndGet ) );
 
@@ -72,7 +72,7 @@ public class IndexingSlotServiceReplaceDocumentsTest
     @Test
     public void testIndexingErrorIsReported( )
     {
-        assertThrows( ElasticClientException.class, ( ) -> IndexingSlotService.replaceDocuments( ( ) -> {
+        assertThrows( ElasticClientException.class, ( ) -> IndexingSlotService.replaceDocuments( 1, ( ) -> {
         }, ( ) -> {
             throw new ElasticClientException( "bulk error", null );
         } ) );

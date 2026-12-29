@@ -188,7 +188,7 @@ public class IndexingSlotService
 
             String strQuery = AppointmentSlotUtil.buildQueryDateRange( apptFormDTO.getIdForm( ),
                     Timestamp.valueOf( startingDate.atStartOfDay( ) ).getTime( ), Timestamp.valueOf( endingDate.atTime( LocalTime.MAX ) ).getTime( ) );
-            replaceDocuments( ( ) -> DataSourceService.deleteByQuery( dataSource, strQuery ),
+            replaceDocuments( apptFormDTO.getIdForm( ), ( ) -> DataSourceService.deleteByQuery( dataSource, strQuery ),
                     ( ) -> DataSourceService.processIncrementalIndexing( sbuilderLogs, dataSource, collResult ) );
             PendingIndexActions.done( listActions );
             AppointmentIndexLog.answered( Operation.SLOT_WRITE );
@@ -483,6 +483,8 @@ public class IndexingSlotService
      * document id, so the remaining documents are overwritten with the current data instead of the form being left
      * without slots in the index.
      *
+     * @param nIdForm
+     *            the id of the form
      * @param delete
      *            the deletion of the documents of the form
      * @param insert
@@ -490,7 +492,7 @@ public class IndexingSlotService
      * @throws ElasticClientException
      *             if the indexing fails
      */
-    static void replaceDocuments( ElasticCall delete, ElasticCall insert ) throws ElasticClientException
+    static void replaceDocuments( int nIdForm, ElasticCall delete, ElasticCall insert ) throws ElasticClientException
     {
         ElasticClientException deletionFailure = null;
         try
@@ -505,7 +507,7 @@ public class IndexingSlotService
         if ( deletionFailure != null )
         {
             // written after the indexing only: during an outage the indexing fails too and its failure is the one to write
-            LOGGER.info( "The documents of a form could not all be deleted before its reindexing, the slots are indexed anyway ({})",
+            LOGGER.warn( "The documents of the form {} could not all be deleted before its reindexing, the slots are indexed anyway ({})", nIdForm,
                     RepeatedErrorLog.describe( deletionFailure ) );
         }
     }
@@ -560,7 +562,7 @@ public class IndexingSlotService
             }
 
             String strQuery = AppointmentSlotUtil.buildQuery( apptFormDTO.getIdForm( ) );
-            replaceDocuments( ( ) -> DataSourceService.deleteByQuery( dataSource, strQuery ),
+            replaceDocuments( apptFormDTO.getIdForm( ), ( ) -> DataSourceService.deleteByQuery( dataSource, strQuery ),
                     ( ) -> DataSourceService.processIncrementalIndexing( sbuilderLogs, dataSource, collResult ) );
         }
 
