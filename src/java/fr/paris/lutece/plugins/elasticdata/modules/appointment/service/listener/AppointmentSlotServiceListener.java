@@ -36,6 +36,9 @@ package fr.paris.lutece.plugins.elasticdata.modules.appointment.service.listener
 import java.time.LocalDate;
 import java.util.Comparator;
 import java.util.List;
+import java.util.function.IntFunction;
+
+import org.apache.logging.log4j.LogManager;
 
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.event.ObservesAsync;
@@ -54,6 +57,7 @@ import fr.paris.lutece.plugins.elasticdata.modules.appointment.service.IndexingS
 import fr.paris.lutece.plugins.elasticdata.modules.appointment.service.PendingIndexActions;
 import fr.paris.lutece.portal.service.event.EventAction;
 import fr.paris.lutece.portal.service.event.Type;
+import fr.paris.lutece.portal.service.util.RepeatedErrorLog;
 
 /**
  * CDI event listener for appointment slot indexing in Elasticsearch
@@ -61,6 +65,9 @@ import fr.paris.lutece.portal.service.event.Type;
 @ApplicationScoped
 public class AppointmentSlotServiceListener
 {
+    private static final RepeatedErrorLog REPEATED_ERRORS = new RepeatedErrorLog( LogManager.getLogger( ) );
+    private static final String KEY_RULE = "appointment.elastic.rule";
+
     @Inject
     private AppointmentSlotDataSource _appointmentSlotDataSource;
 
@@ -90,9 +97,7 @@ public class AppointmentSlotServiceListener
      */
     public void onWeekAssigned( @ObservesAsync @Type( EventAction.CREATE ) WeekDefinitionEvent event )
     {
-        WeekDefinition weekDefinition = event.getWeekDefinition( );
-        ReservationRule reservationRule = ReservationRuleService.findReservationRuleById( weekDefinition.getIdReservationRule( ) );
-        indexRange( reservationRule.getIdForm( ), weekDefinition.getDateOfApply( ), weekDefinition.getEndingDateOfApply( ) );
+        indexWeek( event );
     }
 
     /**
@@ -103,9 +108,7 @@ public class AppointmentSlotServiceListener
      */
     public void onWeekUnassigned( @ObservesAsync @Type( EventAction.REMOVE ) WeekDefinitionEvent event )
     {
-        WeekDefinition weekDefinition = event.getWeekDefinition( );
-        ReservationRule reservationRule = ReservationRuleService.findReservationRuleById( weekDefinition.getIdReservationRule( ) );
-        indexRange( reservationRule.getIdForm( ), weekDefinition.getDateOfApply( ), weekDefinition.getEndingDateOfApply( ) );
+        indexWeek( event );
     }
 
     /**
@@ -194,6 +197,47 @@ public class AppointmentSlotServiceListener
     {
         PendingIndexActions.recordAndIndex( ( ) -> IndexingSlotService.deleteSlotsForm( _appointmentSlotDataSource, event.getIdForm( ) ),
                 PendingIndexActions.key( PendingIndexActions.FORM, event.getIdForm( ) ) );
+    }
+
+    /**
+     * Index the slots of the period of a week definition assigned or unassigned
+     *
+     * @param event
+     *            the week definition event
+     */
+    private void indexWeek( WeekDefinitionEvent event )
+    {
+        int nIdForm = getIdForm( event, ReservationRuleService::findReservationRuleById );
+        if ( nIdForm != 0 )
+        {
+            indexRange( nIdForm, event.getWeekDefinition( ).getDateOfApply( ), event.getWeekDefinition( ).getEndingDateOfApply( ) );
+        }
+    }
+
+    /**
+     * Get the form of a week definition event: the one of the event, or else the one of the reservation rule
+     *
+     * @param event
+     *            the week definition event
+     * @param findRule
+     *            finds a reservation rule from its id
+     * @return the form id, 0 if it is unknown
+     */
+    static int getIdForm( WeekDefinitionEvent event, IntFunction<ReservationRule> findRule )
+    {
+        if ( event.getIdForm( ) != 0 )
+        {
+            return event.getIdForm( );
+        }
+        int nIdRule = event.getWeekDefinition( ).getIdReservationRule( );
+        ReservationRule rule = findRule.apply( nIdRule );
+        if ( rule == null )
+        {
+            REPEATED_ERRORS.warnWithoutException( KEY_RULE, "Reservation rule " + nIdRule + " not found: the Elasticsearch index of the slots is not updated"
+                    + " for the week definition from " + event.getWeekDefinition( ).getDateOfApply( ) + " to " + event.getWeekDefinition( ).getEndingDateOfApply( ) );
+            return 0;
+        }
+        return rule.getIdForm( );
     }
 
     /**
