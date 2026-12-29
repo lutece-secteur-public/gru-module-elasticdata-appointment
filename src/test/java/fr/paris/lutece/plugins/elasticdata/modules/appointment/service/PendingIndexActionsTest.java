@@ -61,6 +61,8 @@ import fr.paris.lutece.util.httpaccess.InvalidResponseStatus;
 public class PendingIndexActionsTest
 {
     private static final int FORM = 7;
+    private static final int APPOINTMENT = 42;
+    private static final String HISTORY_KEY = PendingIndexActions.key( PendingIndexActions.HISTORY, APPOINTMENT );
     private static final String KEY = PendingIndexActions.key( PendingIndexActions.FORM, FORM );
 
     private final MemoryQueue _queue = new MemoryQueue( );
@@ -298,6 +300,75 @@ public class PendingIndexActionsTest
     private static ElasticClientException refusal( int nStatus, String strBody )
     {
         return new ElasticClientException( "refused", new InvalidResponseStatus( "refused", nStatus, strBody, null ) );
+    }
+
+    @Test
+    void anUpdateAloneIsDoneOnce( )
+    {
+        int [ ] wakeUps = countWakeUps( );
+        PendingIndexActions.record( HISTORY_KEY );
+        PendingIndexActions.doneVersions( PendingIndexActions.beginVersions( PendingIndexActions.HISTORY, List.of( APPOINTMENT ) ) );
+        assertTrue( _queue._map.isEmpty( ) );
+        assertEquals( 0, wakeUps [0] );
+    }
+
+    @Test
+    void theLateWriteOfAnotherInstanceIsDoneAgain( )
+    {
+        int [ ] wakeUps = countWakeUps( );
+        PendingIndexActions.record( HISTORY_KEY );
+        Map<String, Integer> slow = PendingIndexActions.beginVersions( PendingIndexActions.HISTORY, List.of( APPOINTMENT ) );
+        // the other instance has newer data and writes them first
+        PendingIndexActions.record( HISTORY_KEY );
+        PendingIndexActions.doneVersions( PendingIndexActions.beginVersions( PendingIndexActions.HISTORY, List.of( APPOINTMENT ) ) );
+        assertTrue( _queue._map.isEmpty( ) );
+
+        PendingIndexActions.doneVersions( slow );
+        assertTrue( _queue._map.containsKey( HISTORY_KEY ) );
+        assertEquals( 1, wakeUps [0] );
+    }
+
+    @Test
+    void aLateWriteDuringANewerOneIsDoneAgain( )
+    {
+        PendingIndexActions.record( HISTORY_KEY );
+        Map<String, Integer> slow = PendingIndexActions.beginVersions( PendingIndexActions.HISTORY, List.of( APPOINTMENT ) );
+        PendingIndexActions.record( HISTORY_KEY );
+        Map<String, Integer> newer = PendingIndexActions.beginVersions( PendingIndexActions.HISTORY, List.of( APPOINTMENT ) );
+        // the old data are written after the new ones, before the end of the newer update
+        PendingIndexActions.doneVersions( slow );
+        PendingIndexActions.doneVersions( newer );
+        assertTrue( _queue._map.containsKey( HISTORY_KEY ) );
+    }
+
+    @Test
+    void theAppointmentAndItsHistoryAreTheSameDocument( )
+    {
+        String strAppointmentKey = PendingIndexActions.key( PendingIndexActions.APPOINTMENT, APPOINTMENT );
+        PendingIndexActions.record( strAppointmentKey );
+        Map<String, Integer> slow = PendingIndexActions.beginVersions( PendingIndexActions.APPOINTMENT, List.of( APPOINTMENT ) );
+        PendingIndexActions.record( HISTORY_KEY );
+        PendingIndexActions.doneVersions( PendingIndexActions.beginVersions( PendingIndexActions.HISTORY, List.of( APPOINTMENT ) ) );
+        PendingIndexActions.doneVersions( slow );
+        assertTrue( _queue._map.containsKey( strAppointmentKey ) );
+    }
+
+    @Test
+    void anIndexingWithoutActionAlsoHasAVersion( )
+    {
+        // the action was removed by the daemon of another instance
+        Map<String, Integer> slow = PendingIndexActions.beginVersions( PendingIndexActions.HISTORY, List.of( APPOINTMENT ) );
+        PendingIndexActions.record( HISTORY_KEY );
+        PendingIndexActions.doneVersions( PendingIndexActions.beginVersions( PendingIndexActions.HISTORY, List.of( APPOINTMENT ) ) );
+        PendingIndexActions.doneVersions( slow );
+        assertTrue( _queue._map.containsKey( HISTORY_KEY ) );
+    }
+
+    private static int [ ] countWakeUps( )
+    {
+        int [ ] wakeUps = new int [ 1];
+        AppointmentIndexLog._wakeUp = ( ) -> wakeUps [0]++;
+        return wakeUps;
     }
 
     @Test

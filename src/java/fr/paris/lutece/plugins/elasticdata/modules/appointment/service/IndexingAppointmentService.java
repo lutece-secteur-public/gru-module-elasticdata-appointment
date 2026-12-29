@@ -222,9 +222,9 @@ public class IndexingAppointmentService
     {
         try
         {
-            List<Integer> listActions = PendingIndexActions.begin( List.of( PendingIndexActions.key( PendingIndexActions.APPOINTMENT, nIdAppointment ) ) );
+            Map<String, Integer> mapVersions = PendingIndexActions.beginVersions( PendingIndexActions.APPOINTMENT, List.of( nIdAppointment ) );
             deleteAppointmentDocument( appointmentDataSource, nIdAppointment );
-            PendingIndexActions.done( listActions );
+            PendingIndexActions.doneVersions( mapVersions );
             AppointmentIndexLog.answered( Operation.APPOINTMENT_REMOVAL );
         }
         catch( ElasticClientException e )
@@ -284,9 +284,9 @@ public class IndexingAppointmentService
             {
                 try
                 {
-                    List<Integer> listActions = PendingIndexActions.begin( List.of( PendingIndexActions.key( PendingIndexActions.HISTORY, nIdAppointment ) ) );
+                    Map<String, Integer> mapVersions = PendingIndexActions.beginVersions( PendingIndexActions.HISTORY, List.of( nIdAppointment ) );
                     deleteHistoryDocuments( appointmentHistoryDataSource, nIdAppointment );
-                    PendingIndexActions.done( listActions );
+                    PendingIndexActions.doneVersions( mapVersions );
                     AppointmentIndexLog.answered( Operation.HISTORY_REMOVAL );
                     break;
                 }
@@ -444,7 +444,7 @@ public class IndexingAppointmentService
     {
         if ( _queueAppointmentHistoryToIndex.isEmpty( ) || _queueAppointmentHistoryToIndex.size( ) < _nBatchSize )
         {
-            List<Integer> listActions = beginActions( PendingIndexActions.HISTORY, List.of( nIdresource ) );
+            Map<String, Integer> mapVersions = PendingIndexActions.beginVersions( PendingIndexActions.HISTORY, List.of( nIdresource ) );
             Appointment appt = AppointmentService.findAppointmentById( nIdresource );
             appt.setSlot( SlotService.findListSlotByIdAppointment( appt.getIdAppointment( ) ) );
             Form form = FormService.findFormLightByPrimaryKey( appt.getSlot( ).get( 0 ).getIdForm( ) );
@@ -454,7 +454,7 @@ public class IndexingAppointmentService
             DataSourceService.partialUpdate( appointmentDataSource, appPartialData.getId( ), appPartialData );
             DataSourceService.processIncrementalIndexing( new StringBuilder( ), appointmentHistoryDataSource,
                     getResourceHistoryDataObject( nIdresource, appt, form ) );
-            PendingIndexActions.done( listActions );
+            PendingIndexActions.doneVersions( mapVersions );
         }
         else
         {
@@ -476,9 +476,9 @@ public class IndexingAppointmentService
     {
         if ( _queueAppointmentToIndex.isEmpty( ) || _queueAppointmentToIndex.size( ) < _nBatchSize )
         {
-            List<Integer> listActions = beginActions( PendingIndexActions.APPOINTMENT, List.of( nIdresource ) );
+            Map<String, Integer> mapVersions = PendingIndexActions.beginVersions( PendingIndexActions.APPOINTMENT, List.of( nIdresource ) );
             DataSourceService.processIncrementalIndexing( appointmentDataSource, builAppointmentDataObject( nIdresource ) );
-            PendingIndexActions.done( listActions );
+            PendingIndexActions.doneVersions( mapVersions );
         }
         else
         {
@@ -580,9 +580,9 @@ public class IndexingAppointmentService
 
             listIdappointment.add( queueApptToIndex.poll( ) );
         }
-        List<Integer> listActions = beginActions( PendingIndexActions.APPOINTMENT, listIdappointment );
+        Map<String, Integer> mapVersions = PendingIndexActions.beginVersions( PendingIndexActions.APPOINTMENT, listIdappointment );
         DataSourceService.processIncrementalIndexing( builder, appointmentDataSource, buildDataObjects( listIdappointment ) );
-        PendingIndexActions.done( listActions );
+        PendingIndexActions.doneVersions( mapVersions );
         LOGGER.debug( builder );
     }
 
@@ -670,25 +670,11 @@ public class IndexingAppointmentService
             listIdappointment.add( queueAppointmentHistoryToIndex.poll( ) );
 
         }
-        List<Integer> listActions = beginActions( PendingIndexActions.HISTORY, listIdappointment );
+        Map<String, Integer> mapVersions = PendingIndexActions.beginVersions( PendingIndexActions.HISTORY, listIdappointment );
         DataSourceService.processIncrementalIndexing( builder, appointmentDataSource, buildDataObjects( listIdappointment ) );
         DataSourceService.processIncrementalIndexing( builder, appointmentHistoryDataSource, buildHistoryWfDataObjects( listIdappointment ) );
-        PendingIndexActions.done( listActions );
+        PendingIndexActions.doneVersions( mapVersions );
         LOGGER.debug( builder );
-    }
-
-    /**
-     * Reads the pending actions of appointments, before their data are read
-     *
-     * @param strType
-     *            the type of the actions
-     * @param listIdAppointment
-     *            the ids of the appointments
-     * @return the ids of the actions to remove once the indexing succeeded
-     */
-    private static List<Integer> beginActions( String strType, List<Integer> listIdAppointment )
-    {
-        return PendingIndexActions.begin( listIdAppointment.stream( ).map( nId -> PendingIndexActions.key( strType, nId ) ).collect( Collectors.toList( ) ) );
     }
 
     /**

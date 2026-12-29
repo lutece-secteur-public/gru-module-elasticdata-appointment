@@ -62,6 +62,9 @@ public class AppointmentIndexReplayService
     /** the run stops there : the cause is then probably the same for all, and the next run starts with other updates */
     private static final int MAX_FAILURES = 20;
 
+    /** the thread that does the pending updates, null when none */
+    private static volatile Thread _replaying;
+
     /** the runs with failures since the last one without */
     private int _nFailedRuns;
 
@@ -95,7 +98,7 @@ public class AppointmentIndexReplayService
         {
             if ( replay( action ) )
             {
-                nDone += PendingIndexActions.isPending( action.getIdResource( ), action.getId( ) ) ? 0 : 1;
+                nDone += PendingIndexActions.isPending( action.getIdResource( ) ) ? 0 : 1;
             }
             else
             {
@@ -134,6 +137,7 @@ public class AppointmentIndexReplayService
     private boolean replay( IndexerAction action )
     {
         long lFailures = AppointmentIndexLog.getFailures( );
+        _replaying = Thread.currentThread( );
         try
         {
             index( PendingIndexActions.split( action.getIdResource( ) ), action );
@@ -145,7 +149,17 @@ public class AppointmentIndexReplayService
                     + RepeatedErrorLog.describe( e ) + ")", e );
             return false;
         }
+        finally
+        {
+            _replaying = null;
+        }
         return AppointmentIndexLog.getFailures( ) == lFailures;
+    }
+
+    /** @return whether the current thread does the pending updates */
+    static boolean isReplaying( )
+    {
+        return Thread.currentThread( ) == _replaying;
     }
 
     /**
@@ -223,6 +237,14 @@ public class AppointmentIndexReplayService
         }
     }
 
+    /**
+     * Updates an appointment from its current data, or removes it from the indexes when it no longer exists
+     *
+     * @param bHistory
+     *            true to update its state and its history too
+     * @param nIdAppointment
+     *            the id of the appointment
+     */
     private void indexAppointment( boolean bHistory, int nIdAppointment )
     {
         if ( AppointmentService.findAppointmentById( nIdAppointment ) == null )

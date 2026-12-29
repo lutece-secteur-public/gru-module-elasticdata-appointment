@@ -35,7 +35,9 @@ package fr.paris.lutece.plugins.elasticdata.modules.appointment.service;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -51,6 +53,9 @@ import fr.paris.lutece.portal.service.util.RepeatedErrorLog;
  *
  * A new request on the same resource replaces the action by one with another id. An indexing reads the id of the action before it reads the data, and only
  * removes this id : a request received meanwhile stays in the queue.
+ *
+ * For an appointment, this id is also the version of the update, shared by all the instances. An indexing whose action was replaced or removed before its end
+ * may have written older data after another instance wrote newer ones : its update is recorded again, and done again from the current data.
  */
 public final class PendingIndexActions
 {
@@ -218,6 +223,7 @@ public final class PendingIndexActions
     {
         try
         {
+            renewRelated( strKey );
             for ( int i = 0; i < RECORD_ATTEMPTS; i++ )
             {
                 IndexerAction action = _queue.find( strKey );
@@ -237,6 +243,102 @@ public final class PendingIndexActions
         catch( RuntimeException e )
         {
             queueFailed( e );
+        }
+    }
+
+    /**
+     * The updates of an appointment and of its history write the same document : a request on one of them gives a new id to the action of the other, so that an
+     * indexing in progress sees that its data may be old.
+     *
+     * @param strKey
+     *            the key of the resource
+     */
+    private static void renewRelated( String strKey )
+    {
+        String [ ] parts = split( strKey );
+        if ( APPOINTMENT.equals( parts [0] ) || HISTORY.equals( parts [0] ) )
+        {
+            String strRelated = key( APPOINTMENT.equals( parts [0] ) ? HISTORY : APPOINTMENT, parts [1] );
+            IndexerAction related = _queue.find( strRelated );
+            if ( related != null )
+            {
+                _queue.remove( related.getId( ) );
+                _queue.add( strRelated );
+            }
+        }
+    }
+
+    /**
+     * Reads the actions of appointments that an indexing will do, and creates the ones already removed by another indexing : without an id, the end of this
+     * indexing could not know that its data are old. To be called before the data are read.
+     *
+     * @param strType
+     *            {@link #APPOINTMENT} or {@link #HISTORY}
+     * @param listIdAppointment
+     *            the ids of the appointments
+     * @return the id of the action of each key, for {@link #doneVersions(Map)}
+     */
+    static Map<String, Integer> beginVersions( String strType, Collection<Integer> listIdAppointment )
+    {
+        Map<String, Integer> mapVersions = new LinkedHashMap<>( );
+        try
+        {
+            for ( Integer nIdAppointment : listIdAppointment )
+            {
+                String strKey = key( strType, nIdAppointment );
+                IndexerAction action = _queue.find( strKey );
+                if ( action == null )
+                {
+                    _queue.add( strKey );
+                    action = _queue.find( strKey );
+                }
+                if ( action != null )
+                {
+                    mapVersions.put( strKey, action.getId( ) );
+                }
+            }
+        }
+        catch( RuntimeException e )
+        {
+            queueFailed( e );
+        }
+        return mapVersions;
+    }
+
+    /**
+     * Ends an indexing of appointments that succeeded : removes its actions, and records again the updates whose action is no longer the one read at the
+     * beginning
+     *
+     * @param mapVersions
+     *            the ids given by {@link #beginVersions(String, Collection)}
+     */
+    static void doneVersions( Map<String, Integer> mapVersions )
+    {
+        boolean bCrossed = false;
+        try
+        {
+            for ( Map.Entry<String, Integer> version : mapVersions.entrySet( ) )
+            {
+                if ( isPending( version.getKey( ), version.getValue( ) ) )
+                {
+                    _queue.remove( version.getValue( ) );
+                }
+                else
+                {
+                    LOGGER.debug( "The update {} of the index crossed a newer one, it is done again", version.getKey( ) );
+                    record( version.getKey( ) );
+                    bCrossed = true;
+                }
+            }
+        }
+        catch( RuntimeException e )
+        {
+            queueFailed( e );
+        }
+        if ( bCrossed && !AppointmentIndexReplayService.isReplaying( ) )
+        {
+            // the daemon does not wake itself up : two instances could go on replacing the actions of each other
+            AppointmentIndexLog._wakeUp.run( );
         }
     }
 
@@ -288,6 +390,16 @@ public final class PendingIndexActions
 
     /**
      * @param strKey
+     *            the key of the resource
+     * @return whether an update of the resource is still to be done
+     */
+    static boolean isPending( String strKey )
+    {
+        return _queue.find( strKey ) != null;
+    }
+
+    /**
+     * @param strKey
      *            the key of a resource
      * @param nIdAction
      *            the id of an action
@@ -305,6 +417,12 @@ public final class PendingIndexActions
         return _queue.list( );
     }
 
+    /**
+     * Logs that the queue cannot be used : the indexing goes on without it
+     *
+     * @param e
+     *            the error
+     */
     private static void queueFailed( RuntimeException e )
     {
         LOGGER.debug( "The queue of the updates of the index cannot be used", e );

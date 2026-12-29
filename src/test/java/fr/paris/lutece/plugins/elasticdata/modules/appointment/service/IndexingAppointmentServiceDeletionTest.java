@@ -79,6 +79,7 @@ public class IndexingAppointmentServiceDeletionTest
         private boolean _bRemoveDuringIndexing;
         private int _nConflictingDeletions;
         private boolean _bDown;
+        private Runnable _otherInstance = ( ) -> { };
 
         @Override
         void indexingAppointmentStateAndHistory( AppointmentDataSource appointmentDataSource, AppointmentHistoryDataSource appointmentHistoryDataSource,
@@ -97,6 +98,7 @@ public class IndexingAppointmentServiceDeletionTest
         void deleteAppointmentDocument( AppointmentDataSource appointmentDataSource, int nIdAppointment ) throws ElasticClientException
         {
             _listOperations.add( "appointment-delete:" + nIdAppointment );
+            _otherInstance.run( );
             if ( _bDown )
             {
                 throw new ElasticClientException( "down", new ConnectException( "down" ) );
@@ -180,6 +182,34 @@ public class IndexingAppointmentServiceDeletionTest
         finally
         {
             AppointmentIndexLog.answered( AppointmentIndexLog.Operation.APPOINTMENT_REMOVAL );
+            AppointmentIndexLog._wakeUp = wakeUp;
+        }
+    }
+
+    /**
+     * Another instance does a newer update of the same appointment during a call to Elasticsearch: the update of this instance is recorded again
+     */
+    @Test
+    public void testUpdateCrossedByAnotherInstance( )
+    {
+        Runnable wakeUp = AppointmentIndexLog._wakeUp;
+        AppointmentIndexLog._wakeUp = ( ) -> { };
+        try
+        {
+            String strKey = PendingIndexActions.key( PendingIndexActions.APPOINTMENT, ID_APPOINTMENT );
+            RecordingService service = new RecordingService( );
+            service._otherInstance = ( ) -> {
+                PendingIndexActions.record( strKey );
+                PendingIndexActions.done( PendingIndexActions.begin( List.of( strKey ) ) );
+            };
+            PendingIndexActions.record( strKey );
+
+            service.deleteAppointmentAndHistory( null, null, ID_APPOINTMENT );
+
+            assertEquals( List.of( strKey ), PendingIndexActions.list( ).stream( ).map( action -> action.getIdResource( ) ).toList( ) );
+        }
+        finally
+        {
             AppointmentIndexLog._wakeUp = wakeUp;
         }
     }

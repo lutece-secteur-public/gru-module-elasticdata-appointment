@@ -168,6 +168,11 @@ final class AppointmentIndexLog
         }
     }
 
+    /**
+     * @param e
+     *            an error of the client of Elasticsearch
+     * @return the HTTP status of the answer that caused it, 0 when there is none
+     */
     private static int status( ElasticClientException e )
     {
         InvalidResponseStatus refusal = ExceptionUtils.throwableOfType( e, InvalidResponseStatus.class );
