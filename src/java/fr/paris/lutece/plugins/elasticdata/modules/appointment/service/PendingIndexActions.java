@@ -180,6 +180,19 @@ public final class PendingIndexActions
         {
             record( strKey );
         }
+        index( indexing, keys );
+    }
+
+    /**
+     * Does updates already recorded, unless an outage was noticed a moment ago. An error does not reach the caller, the updates stay in the queue.
+     *
+     * @param indexing
+     *            what does the updates
+     * @param keys
+     *            the keys of the resources
+     */
+    public static void index( Runnable indexing, String... keys )
+    {
         if ( !AppointmentIndexLog.isPaused( ) )
         {
             try
@@ -201,7 +214,7 @@ public final class PendingIndexActions
      * @param strKey
      *            the key of the resource
      */
-    static void record( String strKey )
+    public static void record( String strKey )
     {
         try
         {

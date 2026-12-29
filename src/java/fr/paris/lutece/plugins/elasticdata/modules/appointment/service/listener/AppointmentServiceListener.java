@@ -34,6 +34,7 @@
 package fr.paris.lutece.plugins.elasticdata.modules.appointment.service.listener;
 
 import jakarta.enterprise.context.ApplicationScoped;
+import jakarta.enterprise.event.Event;
 import jakarta.enterprise.event.Observes;
 import jakarta.enterprise.event.ObservesAsync;
 import jakarta.inject.Inject;
@@ -47,6 +48,7 @@ import fr.paris.lutece.plugins.elasticdata.modules.appointment.service.IndexingA
 import fr.paris.lutece.plugins.elasticdata.modules.appointment.service.PendingIndexActions;
 import fr.paris.lutece.plugins.elasticdata.service.DataSourceUtils;
 import fr.paris.lutece.portal.business.event.ResourceEvent;
+import fr.paris.lutece.portal.service.event.AsyncEvents;
 import fr.paris.lutece.portal.service.event.EventAction;
 import fr.paris.lutece.portal.service.event.Type;
 import fr.paris.lutece.util.sql.TransactionManager;
@@ -64,6 +66,18 @@ public class AppointmentServiceListener
     private AppointmentHistoryDataSource _appointmentHistoryDataSource;
     @Inject
     private IndexingAppointmentService _indexingAppointmentService;
+    @Inject
+    private Event<AppointmentHistoryUpdate> _historyUpdateEvent;
+
+    /**
+     * Fired once the state and the history of an appointment to index are committed and recorded in the queue
+     *
+     * @param idAppointment
+     *            the id of the appointment
+     */
+    public record AppointmentHistoryUpdate( int idAppointment )
+    {
+    }
 
     /**
      * Handle appointment removed event
@@ -105,7 +119,8 @@ public class AppointmentServiceListener
     }
 
     /**
-     * CDI observer for workflow resource update events
+     * CDI observer for workflow resource update events. The update is only recorded here, Elasticsearch is called in the background: the user who does the
+     * action does not wait for it.
      *
      * @param event
      *            the resource event
@@ -118,12 +133,26 @@ public class AppointmentServiceListener
             int nIdAppointment = Integer.parseInt( event.getIdResource( ) );
             // the event may be fired in the transaction of the workflow action : the queue must neither break it nor hold its locks
             TransactionManager.runAfterCommit( DataSourceUtils.getPlugin( ),
-                    ( ) -> PendingIndexActions.recordAndIndex(
-                            ( ) -> _indexingAppointmentService.indexAppointmentStateAndHistory( _appointmentDataSource, _appointmentHistoryDataSource,
-                                    nIdAppointment ),
-                            PendingIndexActions.key( PendingIndexActions.HISTORY, nIdAppointment ) ) );
+                    ( ) -> {
+                        PendingIndexActions.record( PendingIndexActions.key( PendingIndexActions.HISTORY, nIdAppointment ) );
+                        AsyncEvents.fire( _historyUpdateEvent, new AppointmentHistoryUpdate( nIdAppointment ) );
+                    } );
         }
 
+    }
+
+    /**
+     * Indexes the state and the history of an appointment, recorded by {@link #updatedResource(ResourceEvent)}
+     *
+     * @param update
+     *            the update
+     */
+    public void onHistoryUpdate( @ObservesAsync AppointmentHistoryUpdate update )
+    {
+        PendingIndexActions.index(
+                ( ) -> _indexingAppointmentService.indexAppointmentStateAndHistory( _appointmentDataSource, _appointmentHistoryDataSource,
+                        update.idAppointment( ) ),
+                PendingIndexActions.key( PendingIndexActions.HISTORY, update.idAppointment( ) ) );
     }
 
 }
