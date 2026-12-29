@@ -91,6 +91,9 @@ public final class AppointmentSlotUtil
     public static final DateTimeFormatter SLOT__ID_DATE_FORMATTER = DateTimeFormatter.ofPattern( "yyyyMMdd'T'HHmmss" );
     public static final String INSTANCE_NAME = AppPropertiesService.getProperty( AppointmentSlotUtil.PROPERTY_SITE );
     private static final String FIELD_FORM_ID = "appointmentForm.idForms";
+    // the sub-field created by the dynamic mapping of Elasticsearch, with the exact value
+    private static final String FIELD_SITE = "nameInstance.keyword";
+    private static final String FIELD_APPOINTMENT_ID = "appointmentId.keyword";
     private static final ObjectMapper MAPPER = new ObjectMapper( );
 
     /**
@@ -237,7 +240,7 @@ public final class AppointmentSlotUtil
     }
 
     /**
-     * Build the delete-by-query body matching every document of a form.
+     * Build the delete-by-query body matching every document of a form of this site: several sites may share an index, and their forms have the same ids.
      *
      * @param idForm
      *            the Id form
@@ -246,12 +249,12 @@ public final class AppointmentSlotUtil
     public static String buildQuery( int idForm )
     {
         ObjectNode query = MAPPER.createObjectNode( );
-        query.putObject( "query" ).putObject( "term" ).put( FIELD_FORM_ID, idForm );
+        addFormOfThisSite( query, idForm );
         return query.toString( );
     }
 
     /**
-     * Build the delete-by-query body matching the documents of a form whose timestamp lies in a range.
+     * Build the delete-by-query body matching the documents of a form of this site whose timestamp lies in a range.
      *
      * @param idForm
      *            the Id form
@@ -264,8 +267,7 @@ public final class AppointmentSlotUtil
     public static String buildQueryDateRange( int idForm, long startingDate, long endingDate )
     {
         ObjectNode query = MAPPER.createObjectNode( );
-        ArrayNode must = query.putObject( "query" ).putObject( "bool" ).putArray( "must" );
-        must.addObject( ).putObject( "term" ).put( FIELD_FORM_ID, idForm );
+        ArrayNode must = addFormOfThisSite( query, idForm );
         must.addObject( ).putObject( "range" ).putObject( "timestamp" ).put( "from", startingDate ).put( "to", endingDate );
         return query.toString( );
     }
@@ -280,8 +282,26 @@ public final class AppointmentSlotUtil
     public static String buildQueryIdResource( int idResource )
     {
         ObjectNode query = MAPPER.createObjectNode( );
-        query.putObject( "query" ).putObject( "match" ).put( "appointmentId", INSTANCE_NAME + "_" + idResource );
+        // the exact value: the text field is split into words, and "site-2_42" would also match other sites
+        query.putObject( "query" ).putObject( "term" ).put( FIELD_APPOINTMENT_ID, INSTANCE_NAME + "_" + idResource );
         return query.toString( );
+    }
+
+    /**
+     * Add to a query the conditions on the form and on the site
+     *
+     * @param query
+     *            the query
+     * @param idForm
+     *            the Id form
+     * @return the list of the conditions, all of them must be true
+     */
+    private static ArrayNode addFormOfThisSite( ObjectNode query, int idForm )
+    {
+        ArrayNode must = query.putObject( "query" ).putObject( "bool" ).putArray( "must" );
+        must.addObject( ).putObject( "term" ).put( FIELD_FORM_ID, idForm );
+        must.addObject( ).putObject( "term" ).put( FIELD_SITE, INSTANCE_NAME );
+        return must;
     }
 
     /**

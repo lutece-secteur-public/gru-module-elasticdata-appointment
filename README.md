@@ -1,6 +1,12 @@
 # gru-module-elasticdata-appointment
 Module for statistics on appointments
 
+## Mappings
+
+The deletions of the slots and of the history only touch the documents of the site. They use the exact values `nameInstance.keyword` (slots) and `appointmentId.keyword` (history). The default mappings of the module declare these fields. A site that overrides `elasticdata-appointment.appointmentSlotDataSource.mappings` or `elasticdata-appointment.appointmentHistoryDataSource.mappings` must keep them: without them, the deletions find no document and give no error.
+
+An index created with the default mappings of a previous version already has these fields, Elasticsearch adds them with the first document. For an index with other mappings, check it before the update: `GET <index>/_mapping/field/nameInstance.keyword` must not be empty.
+
 ## Update of the index after an outage
 
 Each change of an appointment, of a slot or of a form is recorded in the queue of the indexing before the call to Elasticsearch, and removed from it once Elasticsearch has taken it. While Elasticsearch does not answer, the events only fill the queue: they do not wait for Elasticsearch. After a workflow action, the state and the history are indexed in the background, once the action is saved: the agent does not wait for Elasticsearch.

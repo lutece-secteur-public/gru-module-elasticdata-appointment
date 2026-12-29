@@ -48,7 +48,7 @@ public class AppointmentSlotUtilTest extends LuteceTestCase
     private static final ObjectMapper MAPPER = new ObjectMapper( );
 
     /**
-     * The form query targets the form id of the indexed documents.
+     * The form query targets the form id of the indexed documents of this site: another site may share the index.
      *
      * @throws Exception
      *             if the body is not JSON
@@ -56,8 +56,10 @@ public class AppointmentSlotUtilTest extends LuteceTestCase
     @Test
     public void testFormQuery( ) throws Exception
     {
-        JsonNode query = MAPPER.readTree( AppointmentSlotUtil.buildQuery( 9001 ) );
-        assertEquals( 9001, query.at( "/query/term/appointmentForm.idForms" ).asInt( ) );
+        JsonNode must = MAPPER.readTree( AppointmentSlotUtil.buildQuery( 9001 ) ).at( "/query/bool/must" );
+        assertEquals( 2, must.size( ) );
+        assertEquals( 9001, must.get( 0 ).at( "/term/appointmentForm.idForms" ).asInt( ) );
+        assertEquals( AppointmentSlotUtil.INSTANCE_NAME, must.get( 1 ).at( "/term/nameInstance.keyword" ).asText( ) );
     }
 
     /**
@@ -71,8 +73,9 @@ public class AppointmentSlotUtilTest extends LuteceTestCase
     {
         JsonNode must = MAPPER.readTree( AppointmentSlotUtil.buildQueryDateRange( 9001, 10L, 20L ) ).at( "/query/bool/must" );
         assertEquals( 9001, must.get( 0 ).at( "/term/appointmentForm.idForms" ).asInt( ) );
-        assertEquals( 10L, must.get( 1 ).at( "/range/timestamp/from" ).asLong( ) );
-        assertEquals( 20L, must.get( 1 ).at( "/range/timestamp/to" ).asLong( ) );
+        assertEquals( AppointmentSlotUtil.INSTANCE_NAME, must.get( 1 ).at( "/term/nameInstance.keyword" ).asText( ) );
+        assertEquals( 10L, must.get( 2 ).at( "/range/timestamp/from" ).asLong( ) );
+        assertEquals( 20L, must.get( 2 ).at( "/range/timestamp/to" ).asLong( ) );
     }
 
     /**
@@ -85,6 +88,6 @@ public class AppointmentSlotUtilTest extends LuteceTestCase
     public void testResourceQuery( ) throws Exception
     {
         JsonNode query = MAPPER.readTree( AppointmentSlotUtil.buildQueryIdResource( 42 ) );
-        assertEquals( AppointmentSlotUtil.INSTANCE_NAME + "_42", query.at( "/query/match/appointmentId" ).asText( ) );
+        assertEquals( AppointmentSlotUtil.INSTANCE_NAME + "_42", query.at( "/query/term/appointmentId.keyword" ).asText( ) );
     }
 }
