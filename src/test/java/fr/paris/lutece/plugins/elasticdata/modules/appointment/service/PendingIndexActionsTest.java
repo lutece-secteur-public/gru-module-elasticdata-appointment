@@ -44,6 +44,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.IntPredicate;
 
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Property;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -78,6 +82,7 @@ public class PendingIndexActionsTest
         private final Map<String, IndexerAction> _map = new LinkedHashMap<>( );
         private int _nLastId;
         private boolean _bBroken;
+        private boolean _bRefuses;
 
         @Override
         public IndexerAction find( String strKey )
@@ -90,6 +95,10 @@ public class PendingIndexActionsTest
         public boolean add( String strKey )
         {
             check( );
+            if ( _bRefuses )
+            {
+                return false;
+            }
             IndexerAction action = new IndexerAction( );
             action.setId( ++_nLastId );
             action.setIdResource( strKey );
@@ -259,6 +268,35 @@ public class PendingIndexActionsTest
         _queue._bBroken = true;
         change( );
         assertEquals( List.of( "write 7" ), _index._listCalls );
+    }
+
+    @Test
+    void anUpdateThatCannotBeQueuedIsLogged( )
+    {
+        List<String> listLines = new ArrayList<>( );
+        org.apache.logging.log4j.core.Logger logger = (org.apache.logging.log4j.core.Logger) LogManager.getLogger( PendingIndexActions.class );
+        AbstractAppender appender = new AbstractAppender( "PendingIndexActionsTest", null, null, true, Property.EMPTY_ARRAY )
+        {
+            @Override
+            public void append( LogEvent event )
+            {
+                listLines.add( event.getLevel( ) + " " + event.getMessage( ).getFormattedMessage( ) );
+            }
+        };
+        appender.start( );
+        logger.addAppender( appender );
+        _queue._bRefuses = true;
+        try
+        {
+            change( );
+        }
+        finally
+        {
+            logger.removeAppender( appender );
+            appender.stop( );
+        }
+        assertEquals( List.of( "write 7" ), _index._listCalls, "the update is done all the same" );
+        assertEquals( 1, listLines.stream( ).filter( line -> line.startsWith( "ERROR" ) && line.contains( "is not in the queue" ) ).count( ), "" + listLines );
     }
 
     @Test

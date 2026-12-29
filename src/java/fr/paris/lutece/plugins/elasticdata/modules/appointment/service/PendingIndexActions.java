@@ -238,6 +238,12 @@ public final class PendingIndexActions
                 }
                 // another request on the same resource was recorded at the same time, maybe already read by its indexing
             }
+            if ( _queue.find( strKey ) == null )
+            {
+                REPEATED_ERRORS.errorWithoutException( KEY_QUEUE, "The update " + strKey
+                        + " of the appointment indexes is not in the queue: it is not tried again if it fails" );
+                return;
+            }
             LOGGER.debug( "The update {} is already in the queue", strKey );
         }
         catch( RuntimeException e )
