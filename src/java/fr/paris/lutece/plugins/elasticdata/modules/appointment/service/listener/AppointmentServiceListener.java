@@ -44,9 +44,12 @@ import fr.paris.lutece.plugins.appointment.service.event.AppointmentEvent;
 import fr.paris.lutece.plugins.elasticdata.modules.appointment.service.AppointmentDataSource;
 import fr.paris.lutece.plugins.elasticdata.modules.appointment.service.AppointmentHistoryDataSource;
 import fr.paris.lutece.plugins.elasticdata.modules.appointment.service.IndexingAppointmentService;
+import fr.paris.lutece.plugins.elasticdata.modules.appointment.service.PendingIndexActions;
+import fr.paris.lutece.plugins.elasticdata.service.DataSourceUtils;
 import fr.paris.lutece.portal.business.event.ResourceEvent;
 import fr.paris.lutece.portal.service.event.EventAction;
 import fr.paris.lutece.portal.service.event.Type;
+import fr.paris.lutece.util.sql.TransactionManager;
 
 /**
  * CDI event listener for appointment indexing in Elasticsearch
@@ -70,7 +73,11 @@ public class AppointmentServiceListener
      */
     public void onAppointmentRemoved( @ObservesAsync @Type( EventAction.REMOVE ) AppointmentEvent event )
     {
-        _indexingAppointmentService.deleteAppointmentAndHistory( _appointmentDataSource, _appointmentHistoryDataSource, event.getIdAppointment( ) );
+        PendingIndexActions.recordAndIndex(
+                ( ) -> _indexingAppointmentService.deleteAppointmentAndHistory( _appointmentDataSource, _appointmentHistoryDataSource,
+                        event.getIdAppointment( ) ),
+                PendingIndexActions.key( PendingIndexActions.APPOINTMENT, event.getIdAppointment( ) ),
+                PendingIndexActions.key( PendingIndexActions.HISTORY, event.getIdAppointment( ) ) );
     }
 
     /**
@@ -81,7 +88,8 @@ public class AppointmentServiceListener
      */
     public void onAppointmentDateChanged( @ObservesAsync AppointmentDateChangedEvent event )
     {
-        _indexingAppointmentService.indexAppointment( _appointmentDataSource, event.getIdAppointment( ) );
+        PendingIndexActions.recordAndIndex( ( ) -> _indexingAppointmentService.indexAppointment( _appointmentDataSource, event.getIdAppointment( ) ),
+                PendingIndexActions.key( PendingIndexActions.APPOINTMENT, event.getIdAppointment( ) ) );
     }
 
     /**
@@ -92,7 +100,8 @@ public class AppointmentServiceListener
      */
     public void onAppointmentCreated( @ObservesAsync @Type( EventAction.CREATE ) AppointmentEvent event )
     {
-        _indexingAppointmentService.indexAppointment( _appointmentDataSource, event.getIdAppointment( ) );
+        PendingIndexActions.recordAndIndex( ( ) -> _indexingAppointmentService.indexAppointment( _appointmentDataSource, event.getIdAppointment( ) ),
+                PendingIndexActions.key( PendingIndexActions.APPOINTMENT, event.getIdAppointment( ) ) );
     }
 
     /**
@@ -106,8 +115,13 @@ public class AppointmentServiceListener
         // listener on the actions of the workflow
         if ( event.getTypeResource( ).equals( Appointment.APPOINTMENT_RESOURCE_TYPE ) )
         {
-            _indexingAppointmentService.indexAppointmentStateAndHistory( _appointmentDataSource, _appointmentHistoryDataSource,
-                    Integer.parseInt( event.getIdResource( ) ) );
+            int nIdAppointment = Integer.parseInt( event.getIdResource( ) );
+            // the event may be fired in the transaction of the workflow action : the queue must neither break it nor hold its locks
+            TransactionManager.runAfterCommit( DataSourceUtils.getPlugin( ),
+                    ( ) -> PendingIndexActions.recordAndIndex(
+                            ( ) -> _indexingAppointmentService.indexAppointmentStateAndHistory( _appointmentDataSource, _appointmentHistoryDataSource,
+                                    nIdAppointment ),
+                            PendingIndexActions.key( PendingIndexActions.HISTORY, nIdAppointment ) ) );
         }
 
     }

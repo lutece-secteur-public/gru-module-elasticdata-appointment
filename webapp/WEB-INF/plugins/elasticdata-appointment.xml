@@ -29,4 +29,13 @@
     <!-- Portlet parameters -->
     <portlets>
    </portlets>
+    <!-- Daemons parameters -->
+    <daemons>
+        <daemon>
+            <daemon-id>appointmentIndexReplay</daemon-id>
+            <daemon-name>module.elasticdata.appointment.daemon.appointmentIndexReplay.name</daemon-name>
+            <daemon-description>module.elasticdata.appointment.daemon.appointmentIndexReplay.description</daemon-description>
+            <daemon-class>fr.paris.lutece.plugins.elasticdata.modules.appointment.service.AppointmentIndexReplayDaemon</daemon-class>
+        </daemon>
+    </daemons>
 </plug-in>

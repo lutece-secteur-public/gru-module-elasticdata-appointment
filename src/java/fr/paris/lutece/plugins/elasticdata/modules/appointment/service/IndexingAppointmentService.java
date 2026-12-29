@@ -50,6 +50,7 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 
 import org.apache.commons.collections.CollectionUtils;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import fr.paris.lutece.plugins.appointment.business.appointment.Appointment;
@@ -69,6 +70,7 @@ import fr.paris.lutece.plugins.elasticdata.modules.appointment.business.Appointm
 import fr.paris.lutece.plugins.elasticdata.modules.appointment.business.AppointmentPartialDataObject;
 import fr.paris.lutece.plugins.elasticdata.service.DataSourceService;
 import fr.paris.lutece.plugins.libraryelastic.util.ElasticClientException;
+import fr.paris.lutece.util.httpaccess.InvalidResponseStatus;
 import fr.paris.lutece.plugins.workflowcore.business.resource.ResourceHistory;
 import fr.paris.lutece.plugins.workflowcore.business.resource.ResourceHistoryFilter;
 import fr.paris.lutece.plugins.workflowcore.business.state.State;
@@ -95,6 +97,7 @@ public class IndexingAppointmentService
     private static Queue<Integer> _queueAppointmentHistoryToIndex = new ConcurrentLinkedQueue<>( );
     private static Queue<Integer> _queueAppointmentHistoryToDelete = new ConcurrentLinkedQueue<>( );
     private static final int HISTORY_DELETION_ATTEMPTS = 2;
+    private static final String RESULT_NOT_FOUND = "\"result\":\"not_found\"";
     private static final Logger LOGGER = LogManager.getLogger( );
 
     private static final int _nBatchSize = 100;
@@ -135,6 +138,11 @@ public class IndexingAppointmentService
                 deletePendingHistories( appointmentHistoryDataSource );
                 _bIndexHistoryIsRunning.set( false );
                 processHistoryDeletions( appointmentHistoryDataSource );
+                if ( AppointmentIndexLog.isPaused( ) )
+                {
+                    // the updates stay in the table : each one would wait for its timeout here
+                    _queueAppointmentHistoryToIndex.clear( );
+                }
                 if ( !_queueAppointmentHistoryToIndex.isEmpty( ) )
                 {
                     indexAppointmentStateAndHistory( appointmentDataSource, appointmentHistoryDataSource, _queueAppointmentHistoryToIndex.poll( ) );
@@ -178,6 +186,11 @@ public class IndexingAppointmentService
             finally
             {
                 _bIndexAppointmentIsRunning.set( false );
+                if ( AppointmentIndexLog.isPaused( ) )
+                {
+                    // the updates stay in the table : each one would wait for its timeout here
+                    _queueAppointmentToIndex.clear( );
+                }
                 if ( !_queueAppointmentToIndex.isEmpty( ) )
                 {
                     indexAppointment( appointmentDataSource, _queueAppointmentToIndex.poll( ) );
@@ -209,7 +222,9 @@ public class IndexingAppointmentService
     {
         try
         {
+            List<Integer> listActions = PendingIndexActions.begin( List.of( PendingIndexActions.key( PendingIndexActions.APPOINTMENT, nIdAppointment ) ) );
             deleteAppointmentDocument( appointmentDataSource, nIdAppointment );
+            PendingIndexActions.done( listActions );
             AppointmentIndexLog.answered( Operation.APPOINTMENT_REMOVAL );
         }
         catch( ElasticClientException e )
@@ -256,6 +271,12 @@ public class IndexingAppointmentService
      */
     private void deletePendingHistories( AppointmentHistoryDataSource appointmentHistoryDataSource )
     {
+        if ( AppointmentIndexLog.isPaused( ) )
+        {
+            // the call before this one met an outage : the removals stay in the table, the first one would wait for its timeout here
+            _queueAppointmentHistoryToDelete.clear( );
+            return;
+        }
         Integer nIdAppointment = _queueAppointmentHistoryToDelete.poll( );
         while ( nIdAppointment != null )
         {
@@ -263,15 +284,24 @@ public class IndexingAppointmentService
             {
                 try
                 {
+                    List<Integer> listActions = PendingIndexActions.begin( List.of( PendingIndexActions.key( PendingIndexActions.HISTORY, nIdAppointment ) ) );
                     deleteHistoryDocuments( appointmentHistoryDataSource, nIdAppointment );
+                    PendingIndexActions.done( listActions );
                     AppointmentIndexLog.answered( Operation.HISTORY_REMOVAL );
                     break;
                 }
                 catch( ElasticClientException e )
                 {
-                    if ( nAttempt == HISTORY_DELETION_ATTEMPTS )
+                    boolean bOutage = AppointmentIndexLog.isOutage( e );
+                    if ( bOutage || nAttempt == HISTORY_DELETION_ATTEMPTS )
                     {
                         AppointmentIndexLog.removalFailed( Operation.HISTORY_REMOVAL, "history of the appointment " + nIdAppointment, e );
+                    }
+                    if ( bOutage )
+                    {
+                        // the removals stay in the table : each one would wait for its timeout here
+                        _queueAppointmentHistoryToDelete.clear( );
+                        return;
                     }
                 }
             }
@@ -291,7 +321,33 @@ public class IndexingAppointmentService
      */
     void deleteAppointmentDocument( AppointmentDataSource appointmentDataSource, int nIdAppointment ) throws ElasticClientException
     {
-        DataSourceService.deleteById( appointmentDataSource, String.valueOf( nIdAppointment ) );
+        try
+        {
+            DataSourceService.deleteById( appointmentDataSource, String.valueOf( nIdAppointment ) );
+        }
+        catch( ElasticClientException e )
+        {
+            if ( !isDocumentMissing( e ) )
+            {
+                throw e;
+            }
+            LOGGER.debug( "The appointment {} is not in the index, there is nothing to remove", nIdAppointment );
+        }
+    }
+
+    /**
+     * Tells whether Elasticsearch answered that the document to remove does not exist, for instance because its creation was missed during an outage. Another
+     * 404 (wrong URL) stays an error.
+     *
+     * @param e
+     *            the failure of the removal
+     * @return true if the document does not exist
+     */
+    static boolean isDocumentMissing( ElasticClientException e )
+    {
+        InvalidResponseStatus refusal = ExceptionUtils.throwableOfType( e, InvalidResponseStatus.class );
+        return refusal != null && refusal.getResponseStatus( ) == 404 && refusal.getResponseBody( ) != null
+                && refusal.getResponseBody( ).replace( " ", "" ).contains( RESULT_NOT_FOUND );
     }
 
     /**
@@ -388,6 +444,7 @@ public class IndexingAppointmentService
     {
         if ( _queueAppointmentHistoryToIndex.isEmpty( ) || _queueAppointmentHistoryToIndex.size( ) < _nBatchSize )
         {
+            List<Integer> listActions = beginActions( PendingIndexActions.HISTORY, List.of( nIdresource ) );
             Appointment appt = AppointmentService.findAppointmentById( nIdresource );
             appt.setSlot( SlotService.findListSlotByIdAppointment( appt.getIdAppointment( ) ) );
             Form form = FormService.findFormLightByPrimaryKey( appt.getSlot( ).get( 0 ).getIdForm( ) );
@@ -397,6 +454,7 @@ public class IndexingAppointmentService
             DataSourceService.partialUpdate( appointmentDataSource, appPartialData.getId( ), appPartialData );
             DataSourceService.processIncrementalIndexing( new StringBuilder( ), appointmentHistoryDataSource,
                     getResourceHistoryDataObject( nIdresource, appt, form ) );
+            PendingIndexActions.done( listActions );
         }
         else
         {
@@ -418,8 +476,9 @@ public class IndexingAppointmentService
     {
         if ( _queueAppointmentToIndex.isEmpty( ) || _queueAppointmentToIndex.size( ) < _nBatchSize )
         {
-
+            List<Integer> listActions = beginActions( PendingIndexActions.APPOINTMENT, List.of( nIdresource ) );
             DataSourceService.processIncrementalIndexing( appointmentDataSource, builAppointmentDataObject( nIdresource ) );
+            PendingIndexActions.done( listActions );
         }
         else
         {
@@ -521,7 +580,9 @@ public class IndexingAppointmentService
 
             listIdappointment.add( queueApptToIndex.poll( ) );
         }
+        List<Integer> listActions = beginActions( PendingIndexActions.APPOINTMENT, listIdappointment );
         DataSourceService.processIncrementalIndexing( builder, appointmentDataSource, buildDataObjects( listIdappointment ) );
+        PendingIndexActions.done( listActions );
         LOGGER.debug( builder );
     }
 
@@ -609,9 +670,25 @@ public class IndexingAppointmentService
             listIdappointment.add( queueAppointmentHistoryToIndex.poll( ) );
 
         }
+        List<Integer> listActions = beginActions( PendingIndexActions.HISTORY, listIdappointment );
         DataSourceService.processIncrementalIndexing( builder, appointmentDataSource, buildDataObjects( listIdappointment ) );
         DataSourceService.processIncrementalIndexing( builder, appointmentHistoryDataSource, buildHistoryWfDataObjects( listIdappointment ) );
+        PendingIndexActions.done( listActions );
         LOGGER.debug( builder );
+    }
+
+    /**
+     * Reads the pending actions of appointments, before their data are read
+     *
+     * @param strType
+     *            the type of the actions
+     * @param listIdAppointment
+     *            the ids of the appointments
+     * @return the ids of the actions to remove once the indexing succeeded
+     */
+    private static List<Integer> beginActions( String strType, List<Integer> listIdAppointment )
+    {
+        return PendingIndexActions.begin( listIdAppointment.stream( ).map( nId -> PendingIndexActions.key( strType, nId ) ).collect( Collectors.toList( ) ) );
     }
 
     /**

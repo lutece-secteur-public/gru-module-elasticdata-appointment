@@ -33,6 +33,7 @@
  */
 package fr.paris.lutece.plugins.elasticdata.modules.appointment.service.listener;
 
+import java.time.LocalDate;
 import java.util.Comparator;
 import java.util.List;
 
@@ -50,6 +51,7 @@ import fr.paris.lutece.plugins.appointment.service.event.SlotEvent;
 import fr.paris.lutece.plugins.appointment.service.event.WeekDefinitionEvent;
 import fr.paris.lutece.plugins.elasticdata.modules.appointment.service.AppointmentSlotDataSource;
 import fr.paris.lutece.plugins.elasticdata.modules.appointment.service.IndexingSlotService;
+import fr.paris.lutece.plugins.elasticdata.modules.appointment.service.PendingIndexActions;
 import fr.paris.lutece.portal.service.event.EventAction;
 import fr.paris.lutece.portal.service.event.Type;
 
@@ -76,9 +78,7 @@ public class AppointmentSlotServiceListener
             WeekDefinition weekWithDateMin = listWeek.stream( ).min( Comparator.comparing( WeekDefinition::getDateOfApply ) ).orElse( null );
             WeekDefinition weekWithDateMax = listWeek.stream( ).max( Comparator.comparing( WeekDefinition::getEndingDateOfApply ) ).orElse( null );
 
-            IndexingSlotService.indexFormByDateRange( _appointmentSlotDataSource,
-                    FormService.buildAppointmentFormWithoutReservationRule( event.getIdForm( ) ), weekWithDateMin.getDateOfApply( ),
-                    weekWithDateMax.getEndingDateOfApply( ) );
+            indexRange( event.getIdForm( ), weekWithDateMin.getDateOfApply( ), weekWithDateMax.getEndingDateOfApply( ) );
         }
     }
 
@@ -92,9 +92,7 @@ public class AppointmentSlotServiceListener
     {
         WeekDefinition weekDefinition = event.getWeekDefinition( );
         ReservationRule reservationRule = ReservationRuleService.findReservationRuleById( weekDefinition.getIdReservationRule( ) );
-        IndexingSlotService.indexFormByDateRange( _appointmentSlotDataSource,
-                FormService.buildAppointmentFormWithoutReservationRule( reservationRule.getIdForm( ) ), weekDefinition.getDateOfApply( ),
-                weekDefinition.getEndingDateOfApply( ) );
+        indexRange( reservationRule.getIdForm( ), weekDefinition.getDateOfApply( ), weekDefinition.getEndingDateOfApply( ) );
     }
 
     /**
@@ -107,9 +105,7 @@ public class AppointmentSlotServiceListener
     {
         WeekDefinition weekDefinition = event.getWeekDefinition( );
         ReservationRule reservationRule = ReservationRuleService.findReservationRuleById( weekDefinition.getIdReservationRule( ) );
-        IndexingSlotService.indexFormByDateRange( _appointmentSlotDataSource,
-                FormService.buildAppointmentFormWithoutReservationRule( reservationRule.getIdForm( ) ), weekDefinition.getDateOfApply( ),
-                weekDefinition.getEndingDateOfApply( ) );
+        indexRange( reservationRule.getIdForm( ), weekDefinition.getDateOfApply( ), weekDefinition.getEndingDateOfApply( ) );
     }
 
     /**
@@ -120,7 +116,8 @@ public class AppointmentSlotServiceListener
      */
     public void onSlotChanged( @ObservesAsync @Type( EventAction.UPDATE ) SlotEvent event )
     {
-        IndexingSlotService.indexSlot( event.getIdSlot( ), _appointmentSlotDataSource );
+        PendingIndexActions.recordAndIndex( ( ) -> IndexingSlotService.indexSlot( event.getIdSlot( ), _appointmentSlotDataSource ),
+                PendingIndexActions.key( PendingIndexActions.SLOT, event.getIdSlot( ) ) );
     }
 
     /**
@@ -131,7 +128,8 @@ public class AppointmentSlotServiceListener
      */
     public void onSlotCreated( @ObservesAsync @Type( EventAction.CREATE ) SlotEvent event )
     {
-        IndexingSlotService.indexSlot( event.getIdSlot( ), _appointmentSlotDataSource );
+        PendingIndexActions.recordAndIndex( ( ) -> IndexingSlotService.indexSlot( event.getIdSlot( ), _appointmentSlotDataSource ),
+                PendingIndexActions.key( PendingIndexActions.SLOT, event.getIdSlot( ) ) );
     }
 
     /**
@@ -144,9 +142,8 @@ public class AppointmentSlotServiceListener
     {
         if ( event.getSlot( ) != null )
         {
-            IndexingSlotService.indexFormByDateRange( _appointmentSlotDataSource,
-                    FormService.buildAppointmentFormWithoutReservationRule( event.getSlot( ).getIdForm( ) ),
-                    event.getSlot( ).getEndingDateTime( ).toLocalDate( ), event.getSlot( ).getEndingDateTime( ).toLocalDate( ) );
+            indexRange( event.getSlot( ).getIdForm( ), event.getSlot( ).getEndingDateTime( ).toLocalDate( ),
+                    event.getSlot( ).getEndingDateTime( ).toLocalDate( ) );
         }
     }
 
@@ -158,9 +155,7 @@ public class AppointmentSlotServiceListener
      */
     public void onSlotEndingTimeChanged( @ObservesAsync SlotEndingTimeChangedEvent event )
     {
-        IndexingSlotService.indexFormByDateRange( _appointmentSlotDataSource,
-                FormService.buildAppointmentFormWithoutReservationRule( event.getIdForm( ) ), event.getEndingDateTime( ).toLocalDate( ),
-                event.getEndingDateTime( ).toLocalDate( ) );
+        indexRange( event.getIdForm( ), event.getEndingDateTime( ).toLocalDate( ), event.getEndingDateTime( ).toLocalDate( ) );
     }
 
     /**
@@ -171,7 +166,9 @@ public class AppointmentSlotServiceListener
      */
     public void onFormChanged( @ObservesAsync @Type( EventAction.UPDATE ) FormEvent event )
     {
-        IndexingSlotService.indexForm( _appointmentSlotDataSource, FormService.buildAppointmentFormWithoutReservationRule( event.getIdForm( ) ) );
+        PendingIndexActions.recordAndIndex(
+                ( ) -> IndexingSlotService.indexForm( _appointmentSlotDataSource, FormService.buildAppointmentFormWithoutReservationRule( event.getIdForm( ) ) ),
+                PendingIndexActions.key( PendingIndexActions.FORM, event.getIdForm( ) ) );
     }
 
     /**
@@ -182,7 +179,9 @@ public class AppointmentSlotServiceListener
      */
     public void onFormCreated( @ObservesAsync @Type( EventAction.CREATE ) FormEvent event )
     {
-        IndexingSlotService.indexForm( _appointmentSlotDataSource, FormService.buildAppointmentFormWithoutReservationRule( event.getIdForm( ) ) );
+        PendingIndexActions.recordAndIndex(
+                ( ) -> IndexingSlotService.indexForm( _appointmentSlotDataSource, FormService.buildAppointmentFormWithoutReservationRule( event.getIdForm( ) ) ),
+                PendingIndexActions.key( PendingIndexActions.FORM, event.getIdForm( ) ) );
     }
 
     /**
@@ -193,7 +192,25 @@ public class AppointmentSlotServiceListener
      */
     public void onFormRemoved( @ObservesAsync @Type( EventAction.REMOVE ) FormEvent event )
     {
-        IndexingSlotService.deleteSlotsForm( _appointmentSlotDataSource, event.getIdForm( ) );
+        PendingIndexActions.recordAndIndex( ( ) -> IndexingSlotService.deleteSlotsForm( _appointmentSlotDataSource, event.getIdForm( ) ),
+                PendingIndexActions.key( PendingIndexActions.FORM, event.getIdForm( ) ) );
     }
 
+    /**
+     * Index the slots of a form between two dates
+     *
+     * @param nIdForm
+     *            the form id
+     * @param startingDate
+     *            the first date
+     * @param endingDate
+     *            the last date
+     */
+    private void indexRange( int nIdForm, LocalDate startingDate, LocalDate endingDate )
+    {
+        PendingIndexActions.recordAndIndex(
+                ( ) -> IndexingSlotService.indexFormByDateRange( _appointmentSlotDataSource, FormService.buildAppointmentFormWithoutReservationRule( nIdForm ),
+                        startingDate, endingDate ),
+                PendingIndexActions.key( PendingIndexActions.RANGE, nIdForm, startingDate, endingDate ) );
+    }
 }

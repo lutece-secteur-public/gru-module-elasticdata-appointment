@@ -37,18 +37,21 @@ import java.io.IOException;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import fr.paris.lutece.plugins.libraryelastic.util.ElasticClientException;
+import fr.paris.lutece.portal.service.daemon.AppDaemonService;
 import fr.paris.lutece.portal.service.util.RepeatedErrorLog;
 import fr.paris.lutece.util.httpaccess.InvalidResponseStatus;
 
 /**
- * Logs the failed writes of the appointments and of their slots in Elasticsearch. The module writes the index at each event and keeps no list of the failed
- * writes: the lines say that the index is not up to date and how to repair it. The messages of the exceptions hold the URL, they are written at the DEBUG level.
+ * Logs the failed writes of the appointments and of their slots in Elasticsearch. The failed writes stay in the queue of
+ * {@link PendingIndexActions} and {@link AppointmentIndexReplayDaemon} does them again: the lines say that the index is not up to date meanwhile. The messages of the exceptions hold the URL, they are written at the DEBUG level.
  */
 final class AppointmentIndexLog
 {
@@ -56,8 +59,13 @@ final class AppointmentIndexLog
     private static final RepeatedErrorLog REPEATED_ERRORS = new RepeatedErrorLog( LOGGER );
     private static final String KEY_OUTAGE = "appointment.elastic.outage";
     private static final String KEY_REFUSED = "appointment.elastic.refused.";
-    private static final String REPAIR = "run a full indexing with reset";
+    private static final String REPAIR = "it stays in the queue and is tried again";
+    /** Elasticsearch is not called again by the events during this time after an outage is noticed, the updates only go to the queue */
+    private static final long PAUSE_NANOS = TimeUnit.SECONDS.toNanos( 30 );
     private static final Set<Integer> GATEWAY_STATUS = Set.of( 502, 503, 504 );
+
+    /** Wakes up the daemon that does the pending updates (replaced by a test double in the unit tests) */
+    static Runnable _wakeUp = ( ) -> AppDaemonService.signalDaemon( AppointmentIndexReplayDaemon.ID );
 
     /** The operations: a refusal lasts until the same operation succeeds */
     enum Operation
@@ -67,6 +75,12 @@ final class AppointmentIndexLog
 
     /** The keys of the refusals that last, for each operation */
     private static final Map<Operation, Set<String>> CURRENT_REFUSALS = new ConcurrentHashMap<>( );
+
+    /** The number of failed writes */
+    private static final AtomicLong FAILURES = new AtomicLong( );
+
+    /** When the last call that met an outage failed, null when Elasticsearch answers */
+    private static volatile Long _lOutage;
 
     /** Private constructor */
     private AppointmentIndexLog( )
@@ -85,15 +99,16 @@ final class AppointmentIndexLog
      */
     static void failed( Operation operation, String strWhat, ElasticClientException e )
     {
-        InvalidResponseStatus refusal = ExceptionUtils.throwableOfType( e, InvalidResponseStatus.class );
-        int nStatus = refusal == null ? 0 : refusal.getResponseStatus( );
+        FAILURES.incrementAndGet( );
+        int nStatus = status( e );
         String strReason = nStatus > 0 ? "status " + nStatus : RepeatedErrorLog.describe( e );
         LOGGER.debug( "Failed write in Elasticsearch: {}", strWhat, e );
 
-        if ( GATEWAY_STATUS.contains( nStatus ) || ( nStatus == 0 && ExceptionUtils.indexOfType( e, IOException.class ) >= 0 ) )
+        if ( isOutage( e ) )
         {
+            _lOutage = System.nanoTime( );
             REPEATED_ERRORS.errorWithoutException( KEY_OUTAGE, "Elasticsearch cannot be reached (" + strReason + ") : " + strWhat
-                    + " not updated in the index. The changes made during the outage are not indexed again: once it answers, " + REPAIR + ".", e );
+                    + " not updated in the index, " + REPAIR + ".", e );
         }
         else
             if ( nStatus > 0 )
@@ -101,11 +116,11 @@ final class AppointmentIndexLog
                 String strKey = KEY_REFUSED + operation + "." + nStatus;
                 CURRENT_REFUSALS.computeIfAbsent( operation, key -> ConcurrentHashMap.newKeySet( ) ).add( strKey );
                 REPEATED_ERRORS.errorWithoutException( strKey, "Elasticsearch refused a write (" + strReason + ") : " + strWhat
-                        + " not updated in the index. Check the URL, the account and the index, then " + REPAIR + ".", e );
+                        + " not updated in the index, " + REPAIR + ". Check the URL, the account and the index.", e );
             }
             else
             {
-                LOGGER.error( "Error indexing in Elasticsearch ({}) : {} not updated in the index", strReason, strWhat );
+                LOGGER.error( "Error indexing in Elasticsearch ({}) : {} not updated in the index, {}", strReason, strWhat, REPAIR );
             }
     }
 
@@ -122,7 +137,7 @@ final class AppointmentIndexLog
     static void removalFailed( Operation operation, String strWhat, ElasticClientException e )
     {
         failed( operation, strWhat, e );
-        LOGGER.warn( "Removed but still in the Elasticsearch index: {}. To take it off, {}.", strWhat, REPAIR );
+        LOGGER.warn( "Removed but still in the Elasticsearch index: {}, {}.", strWhat, REPAIR );
     }
 
     /**
@@ -133,6 +148,8 @@ final class AppointmentIndexLog
      */
     static void answered( Operation operation )
     {
+        boolean bOutage = _lOutage != null;
+        _lOutage = null;
         long lCount = REPEATED_ERRORS.end( KEY_OUTAGE );
         Set<String> setKeys = CURRENT_REFUSALS.remove( operation );
 
@@ -143,7 +160,47 @@ final class AppointmentIndexLog
 
         if ( lCount > 0 )
         {
-            LOGGER.warn( "Elasticsearch answers again after {} failed write(s) on this instance. The appointment index is not up to date: {}.", lCount, REPAIR );
+            LOGGER.info( "Elasticsearch answers again after {} failed write(s) on this instance, the pending updates of the appointment index are done now", lCount );
         }
+        if ( bOutage || lCount > 0 )
+        {
+            _wakeUp.run( );
+        }
+    }
+
+    private static int status( ElasticClientException e )
+    {
+        InvalidResponseStatus refusal = ExceptionUtils.throwableOfType( e, InvalidResponseStatus.class );
+        return refusal == null ? 0 : refusal.getResponseStatus( );
+    }
+
+    /**
+     * @param e
+     *            the failure of a call
+     * @return whether Elasticsearch cannot be reached : another call would wait for its timeout too
+     */
+    static boolean isOutage( ElasticClientException e )
+    {
+        int nStatus = status( e );
+        return GATEWAY_STATUS.contains( nStatus ) || ( nStatus == 0 && ExceptionUtils.indexOfType( e, IOException.class ) >= 0 );
+    }
+
+    /** @return the number of failed writes of this instance */
+    static long getFailures( )
+    {
+        return FAILURES.get( );
+    }
+
+    /** @return whether the last call met an outage */
+    static boolean isOutage( )
+    {
+        return _lOutage != null;
+    }
+
+    /** @return whether an event must leave its update to the queue : an outage was noticed a moment ago, each call would wait for its timeout */
+    static boolean isPaused( )
+    {
+        Long lOutage = _lOutage;
+        return lOutage != null && System.nanoTime( ) - lOutage < PAUSE_NANOS;
     }
 }

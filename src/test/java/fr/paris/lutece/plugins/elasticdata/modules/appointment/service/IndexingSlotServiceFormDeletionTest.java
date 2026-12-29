@@ -56,6 +56,7 @@ public class IndexingSlotServiceFormDeletionTest
     private static final int ID_FORM = 7;
     private final IndexingSlotService.FormSlotsIndex _defaultIndex = IndexingSlotService._formSlotsIndex;
     private final IntPredicate _defaultFormExists = IndexingSlotService._formExists;
+    private final PendingIndexActions.Queue _defaultQueue = PendingIndexActions._queue;
 
     /**
      * Test double: records the writes and the deletions of the slots of a form instead of calling Elastic
@@ -99,6 +100,7 @@ public class IndexingSlotServiceFormDeletionTest
     public void initForms( )
     {
         IndexingSlotService._formExists = nIdForm -> true;
+        PendingIndexActions._queue = new PendingIndexActionsTest.MemoryQueue( );
     }
 
     @AfterEach
@@ -106,6 +108,7 @@ public class IndexingSlotServiceFormDeletionTest
     {
         IndexingSlotService._formExists = _defaultFormExists;
         IndexingSlotService._formSlotsIndex = _defaultIndex;
+        PendingIndexActions._queue = _defaultQueue;
     }
 
     private static AppointmentFormDTO form( )

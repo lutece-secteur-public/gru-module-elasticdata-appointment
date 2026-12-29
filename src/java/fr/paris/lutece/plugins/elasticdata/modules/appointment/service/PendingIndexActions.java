@@ -1,0 +1,301 @@
+/*
+ * Copyright (c) 2002-2021, City of Paris
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ *
+ *  1. Redistributions of source code must retain the above copyright notice
+ *     and the following disclaimer.
+ *
+ *  2. Redistributions in binary form must reproduce the above copyright notice
+ *     and the following disclaimer in the documentation and/or other materials
+ *     provided with the distribution.
+ *
+ *  3. Neither the name of 'Mairie de Paris' nor 'Lutece' nor the names of its
+ *     contributors may be used to endorse or promote products derived from
+ *     this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
+ * LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ * POSSIBILITY OF SUCH DAMAGE.
+ *
+ * License 1.0
+ */
+package fr.paris.lutece.plugins.elasticdata.modules.appointment.service;
+
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.List;
+
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+
+import fr.paris.lutece.plugins.elasticdata.business.IndexerAction;
+import fr.paris.lutece.plugins.elasticdata.business.IndexerActionHome;
+import fr.paris.lutece.portal.service.util.RepeatedErrorLog;
+
+/**
+ * The updates of the indexes that are not done yet, kept in the queue of plugin-elasticdata (table elasticdata_indexer_action) under a data source id of their
+ * own : the incremental daemon of plugin-elasticdata, which expects one document by resource, does not read them. An update is recorded before the call to
+ * Elasticsearch and removed once it succeeded, {@link AppointmentIndexReplayDaemon} does again the ones that stay.
+ *
+ * A new request on the same resource replaces the action by one with another id. An indexing reads the id of the action before it reads the data, and only
+ * removes this id : a request received meanwhile stays in the queue.
+ */
+public final class PendingIndexActions
+{
+    static final String ID_DATASOURCE = "elasticdata-appointment.pending";
+    public static final String SLOT = "slot";
+    public static final String FORM = "form";
+    public static final String RANGE = "range";
+    public static final String APPOINTMENT = "appointment";
+    public static final String HISTORY = "history";
+    private static final String SEPARATOR = ":";
+    private static final int RECORD_ATTEMPTS = 3;
+    private static final Logger LOGGER = LogManager.getLogger( );
+    private static final RepeatedErrorLog REPEATED_ERRORS = new RepeatedErrorLog( LOGGER );
+    private static final String KEY_QUEUE = "appointment.elastic.queue";
+    private static final String KEY_UPDATE = "appointment.elastic.update";
+
+    /** The queue (replaced by a test double in the unit tests) */
+    static Queue _queue = new DatabaseQueue( );
+
+    /** The queue of the actions */
+    interface Queue
+    {
+        /**
+         * @param strKey
+         *            the key of a resource
+         * @return the action of this resource, null if none
+         */
+        IndexerAction find( String strKey );
+
+        /**
+         * @param strKey
+         *            the key of a resource
+         * @return false if this resource already has an action
+         */
+        boolean add( String strKey );
+
+        /**
+         * @param nIdAction
+         *            the id of the action to remove
+         */
+        void remove( int nIdAction );
+
+        /** @return all the actions, the oldest first */
+        List<IndexerAction> list( );
+    }
+
+    /** The table of plugin-elasticdata */
+    private static final class DatabaseQueue implements Queue
+    {
+        @Override
+        public IndexerAction find( String strKey )
+        {
+            return IndexerActionHome.findByIdResource( strKey, ID_DATASOURCE );
+        }
+
+        @Override
+        public boolean add( String strKey )
+        {
+            IndexerAction action = new IndexerAction( );
+            action.setIdResource( strKey );
+            action.setIdDataSource( ID_DATASOURCE );
+            action.setIdTask( IndexerAction.TASK_MODIFY );
+            return IndexerActionHome.createIfAbsent( action );
+        }
+
+        @Override
+        public void remove( int nIdAction )
+        {
+            IndexerActionHome.remove( nIdAction );
+        }
+
+        @Override
+        public List<IndexerAction> list( )
+        {
+            return IndexerActionHome.getIndexerActionsList( ID_DATASOURCE );
+        }
+    }
+
+    /** Private constructor */
+    private PendingIndexActions( )
+    {
+    }
+
+    /**
+     * Builds the key of a resource
+     *
+     * @param strType
+     *            the type
+     * @param parts
+     *            the id, and the dates of a range
+     * @return the key
+     */
+    public static String key( String strType, Object... parts )
+    {
+        StringBuilder sb = new StringBuilder( strType );
+        for ( Object part : parts )
+        {
+            sb.append( SEPARATOR ).append( part );
+        }
+        return sb.toString( );
+    }
+
+    /**
+     * Splits a key built by {@link #key(String, Object...)}
+     *
+     * @param strKey
+     *            the key
+     * @return the type and its parts
+     */
+    static String [ ] split( String strKey )
+    {
+        return strKey.split( SEPARATOR );
+    }
+
+    /**
+     * Records updates, then does them. During an outage they are only recorded : each call would wait for its timeout. An error does not reach the caller,
+     * which may be the action of a user : the updates stay in the queue.
+     *
+     * @param indexing
+     *            what does the updates
+     * @param keys
+     *            the keys of the resources
+     */
+    public static void recordAndIndex( Runnable indexing, String... keys )
+    {
+        for ( String strKey : keys )
+        {
+            record( strKey );
+        }
+        if ( !AppointmentIndexLog.isPaused( ) )
+        {
+            try
+            {
+                indexing.run( );
+            }
+            catch( RuntimeException e )
+            {
+                LOGGER.debug( "The update {} of the index failed", ( ) -> String.join( ", ", keys ), ( ) -> e );
+                REPEATED_ERRORS.errorWithoutException( KEY_UPDATE, "The update " + String.join( ", ", keys ) + " of the appointment indexes failed ("
+                        + RepeatedErrorLog.describe( e ) + "), it stays in the queue and is tried again", e );
+            }
+        }
+    }
+
+    /**
+     * Records an update before it is done. The indexing goes on when the queue cannot be written : it is then as if the queue did not exist.
+     *
+     * @param strKey
+     *            the key of the resource
+     */
+    static void record( String strKey )
+    {
+        try
+        {
+            for ( int i = 0; i < RECORD_ATTEMPTS; i++ )
+            {
+                IndexerAction action = _queue.find( strKey );
+                if ( action != null )
+                {
+                    _queue.remove( action.getId( ) );
+                }
+                if ( _queue.add( strKey ) )
+                {
+                    REPEATED_ERRORS.end( KEY_QUEUE );
+                    return;
+                }
+                // another request on the same resource was recorded at the same time, maybe already read by its indexing
+            }
+            LOGGER.debug( "The update {} is already in the queue", strKey );
+        }
+        catch( RuntimeException e )
+        {
+            queueFailed( e );
+        }
+    }
+
+    /**
+     * Reads the actions that an indexing will do. To be called before the data are read.
+     *
+     * @param listKeys
+     *            the keys of the resources
+     * @return the ids of the actions, for {@link #done(Collection)}
+     */
+    static List<Integer> begin( Collection<String> listKeys )
+    {
+        List<Integer> listIds = new ArrayList<>( );
+        try
+        {
+            for ( String strKey : listKeys )
+            {
+                IndexerAction action = _queue.find( strKey );
+                if ( action != null )
+                {
+                    listIds.add( action.getId( ) );
+                }
+            }
+        }
+        catch( RuntimeException e )
+        {
+            queueFailed( e );
+        }
+        return listIds;
+    }
+
+    /**
+     * Removes the actions of an indexing that succeeded
+     *
+     * @param listIds
+     *            the ids given by {@link #begin(Collection)}
+     */
+    static void done( Collection<Integer> listIds )
+    {
+        try
+        {
+            listIds.forEach( _queue::remove );
+        }
+        catch( RuntimeException e )
+        {
+            queueFailed( e );
+        }
+    }
+
+    /**
+     * @param strKey
+     *            the key of a resource
+     * @param nIdAction
+     *            the id of an action
+     * @return whether this action of the resource is still in the queue
+     */
+    static boolean isPending( String strKey, int nIdAction )
+    {
+        IndexerAction action = _queue.find( strKey );
+        return action != null && action.getId( ) == nIdAction;
+    }
+
+    /** @return all the actions */
+    static List<IndexerAction> list( )
+    {
+        return _queue.list( );
+    }
+
+    private static void queueFailed( RuntimeException e )
+    {
+        LOGGER.debug( "The queue of the updates of the index cannot be used", e );
+        REPEATED_ERRORS.errorWithoutException( KEY_QUEUE, "The queue of the updates of the appointment index cannot be used (" + RepeatedErrorLog.describe( e )
+                + ") : an update that fails now will not be done again", e );
+    }
+}

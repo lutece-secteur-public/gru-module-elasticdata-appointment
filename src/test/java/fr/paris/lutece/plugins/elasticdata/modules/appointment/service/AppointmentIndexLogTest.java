@@ -41,6 +41,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.net.ConnectException;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import fr.paris.lutece.plugins.elasticdata.modules.appointment.service.AppointmentIndexLog.Operation;
 import org.apache.logging.log4j.Level;
@@ -66,15 +67,20 @@ public class AppointmentIndexLogTest
     private org.apache.logging.log4j.core.Logger _logger;
     private AbstractAppender _appender;
     private Level _previousLevel;
+    private Runnable _previousWakeUp;
+    private final AtomicInteger _nWakeUps = new AtomicInteger( );
 
     @BeforeEach
     void startCapture( )
     {
+        _previousWakeUp = AppointmentIndexLog._wakeUp;
+        AppointmentIndexLog._wakeUp = _nWakeUps::incrementAndGet;
         for ( Operation operation : Operation.values( ) )
         {
             AppointmentIndexLog.answered( operation );
         }
 
+        _nWakeUps.set( 0 );
         _logger = (org.apache.logging.log4j.core.Logger) LogManager.getLogger( AppointmentIndexLog.class );
         _appender = new AbstractAppender( "AppointmentIndexLogTest", null, null, true, Property.EMPTY_ARRAY )
         {
@@ -101,10 +107,11 @@ public class AppointmentIndexLogTest
         {
             AppointmentIndexLog.answered( operation );
         }
+        AppointmentIndexLog._wakeUp = _previousWakeUp;
     }
 
     /**
-     * An outage is written once, then its end with the advice of a full indexing
+     * An outage is written once, then its end, which wakes up the daemon of the pending updates
      */
     @Test
     void testOutageThenReturn( )
@@ -113,13 +120,16 @@ public class AppointmentIndexLogTest
         AppointmentIndexLog.failed( Operation.APPOINTMENT_WRITE, "slot 2", new ElasticClientException( CANARY, new ConnectException( CANARY ) ) );
         assertEquals( 1, _listEvents.size( ) );
         assertLine( 0, Level.ERROR, "Elasticsearch cannot be reached" );
-        assertLine( 0, Level.ERROR, "full indexing" );
+        assertLine( 0, Level.ERROR, "it stays in the queue" );
+        assertTrue( AppointmentIndexLog.isPaused( ) );
+        assertEquals( 0, _nWakeUps.get( ) );
 
         AppointmentIndexLog.answered( Operation.APPOINTMENT_WRITE );
         AppointmentIndexLog.answered( Operation.APPOINTMENT_WRITE );
         assertEquals( 2, _listEvents.size( ) );
-        assertLine( 1, Level.WARN, "answers again after 2 failed write(s)" );
-        assertLine( 1, Level.WARN, "full indexing" );
+        assertLine( 1, Level.INFO, "answers again after 2 failed write(s)" );
+        assertFalse( AppointmentIndexLog.isPaused( ) );
+        assertEquals( 1, _nWakeUps.get( ), "not at each success" );
     }
 
     /**
@@ -181,7 +191,7 @@ public class AppointmentIndexLogTest
 
         AppointmentIndexLog.answered( Operation.APPOINTMENT_WRITE );
         assertEquals( 2, _listEvents.size( ) );
-        assertLine( 1, Level.WARN, "after 2 failed write(s)" );
+        assertLine( 1, Level.INFO, "after 2 failed write(s)" );
     }
 
     private void assertLine( int nIndex, Level level, String strFragment )

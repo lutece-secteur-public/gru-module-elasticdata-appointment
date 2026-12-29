@@ -116,7 +116,9 @@ public class IndexingSlotService
             {
                 while ( bIndexToLunch.compareAndSet( true, false ) )
                 {
+                    List<Integer> listActions = PendingIndexActions.begin( List.of( PendingIndexActions.key( PendingIndexActions.FORM, apptFormDTO.getIdForm( ) ) ) );
                     _formSlotsIndex.reindex( dataSource, apptFormDTO, sbuilderLogs );
+                    PendingIndexActions.done( listActions );
                     AppointmentIndexLog.answered( Operation.SLOT_WRITE );
                 }
 
@@ -172,6 +174,8 @@ public class IndexingSlotService
         StringBuilder sbuilderLogs = new StringBuilder( );
         try
         {
+            List<Integer> listActions = PendingIndexActions
+                    .begin( List.of( PendingIndexActions.key( PendingIndexActions.RANGE, apptFormDTO.getIdForm( ), startingDate, endingDate ) ) );
             Collection<DataObject> collResult = new ArrayList<>( );
             Category category = CategoryHome.findByPrimaryKey( apptFormDTO.getIdCategory( ) );
             List<Slot> listSlots = SlotService.buildListSlot( apptFormDTO.getIdForm( ), WeekDefinitionService.findAllWeekDefinition( apptFormDTO.getIdForm( ) ),
@@ -186,6 +190,7 @@ public class IndexingSlotService
                     Timestamp.valueOf( startingDate.atStartOfDay( ) ).getTime( ), Timestamp.valueOf( endingDate.atTime( LocalTime.MAX ) ).getTime( ) );
             replaceDocuments( ( ) -> DataSourceService.deleteByQuery( dataSource, strQuery ),
                     ( ) -> DataSourceService.processIncrementalIndexing( sbuilderLogs, dataSource, collResult ) );
+            PendingIndexActions.done( listActions );
             AppointmentIndexLog.answered( Operation.SLOT_WRITE );
         }
         catch( ElasticClientException e )
@@ -229,6 +234,11 @@ public class IndexingSlotService
             finally
             {
                 _bIndexIsRunning.set( false );
+                if ( AppointmentIndexLog.isPaused( ) )
+                {
+                    // the updates stay in the table : each one would wait for its timeout here
+                    _queueSlotToIndex.clear( );
+                }
                 if ( !_queueSlotToIndex.isEmpty( ) )
                 {
                     indexSlot( _queueSlotToIndex.poll( ), dataSource );
@@ -324,15 +334,18 @@ public class IndexingSlotService
             {
                 try
                 {
+                    List<Integer> listActions = PendingIndexActions.begin( List.of( PendingIndexActions.key( PendingIndexActions.FORM, nIdForm ) ) );
                     _formSlotsIndex.deleteSlots( dataSource, nIdForm );
+                    PendingIndexActions.done( listActions );
                     AppointmentIndexLog.answered( Operation.SLOT_REMOVAL );
                     return;
                 }
                 catch( ElasticClientException e )
                 {
-                    if ( nAttempt == FORM_DELETION_ATTEMPTS )
+                    if ( nAttempt == FORM_DELETION_ATTEMPTS || AppointmentIndexLog.isOutage( e ) )
                     {
                         AppointmentIndexLog.removalFailed( Operation.SLOT_REMOVAL, "slots of the form " + nIdForm, e );
+                        return;
                     }
                 }
             }
@@ -377,15 +390,19 @@ public class IndexingSlotService
     private static void indexListSlot( List<Integer> listIdSlot, DataSource dataSource ) throws ElasticClientException
     {
         Set<Integer> setIdForm = new HashSet<>( );
+        List<Integer> listActions = PendingIndexActions
+                .begin( listIdSlot.stream( ).map( nIdSlot -> PendingIndexActions.key( PendingIndexActions.SLOT, nIdSlot ) ).collect( Collectors.toList( ) ) );
         List<DataObject> listObjects = builAppointmentSlotDataObject( listIdSlot, setIdForm );
         if ( listObjects.isEmpty( ) )
         {
+            PendingIndexActions.done( listActions );
             return;
         }
         StringBuilder builder = new StringBuilder( );
         try
         {
             DataSourceService.processIncrementalIndexing( builder, dataSource, listObjects );
+            PendingIndexActions.done( listActions );
             AppointmentIndexLog.answered( Operation.SLOT_WRITE );
         }
         finally

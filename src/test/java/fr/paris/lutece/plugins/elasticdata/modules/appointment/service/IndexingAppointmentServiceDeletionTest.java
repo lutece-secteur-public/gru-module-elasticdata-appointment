@@ -36,9 +36,12 @@ package fr.paris.lutece.plugins.elasticdata.modules.appointment.service;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
+import java.net.ConnectException;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import jakarta.enterprise.inject.Vetoed;
@@ -50,6 +53,20 @@ import fr.paris.lutece.plugins.libraryelastic.util.ElasticClientException;
  */
 public class IndexingAppointmentServiceDeletionTest
 {
+    private final PendingIndexActions.Queue _defaultQueue = PendingIndexActions._queue;
+
+    @BeforeEach
+    public void initQueue( )
+    {
+        PendingIndexActions._queue = new PendingIndexActionsTest.MemoryQueue( );
+    }
+
+    @AfterEach
+    public void restoreQueue( )
+    {
+        PendingIndexActions._queue = _defaultQueue;
+    }
+
     private static final int ID_APPOINTMENT = 42;
 
     /**
@@ -61,6 +78,7 @@ public class IndexingAppointmentServiceDeletionTest
         private final List<String> _listOperations = new CopyOnWriteArrayList<>( );
         private boolean _bRemoveDuringIndexing;
         private int _nConflictingDeletions;
+        private boolean _bDown;
 
         @Override
         void indexingAppointmentStateAndHistory( AppointmentDataSource appointmentDataSource, AppointmentHistoryDataSource appointmentHistoryDataSource,
@@ -76,9 +94,13 @@ public class IndexingAppointmentServiceDeletionTest
         }
 
         @Override
-        void deleteAppointmentDocument( AppointmentDataSource appointmentDataSource, int nIdAppointment )
+        void deleteAppointmentDocument( AppointmentDataSource appointmentDataSource, int nIdAppointment ) throws ElasticClientException
         {
             _listOperations.add( "appointment-delete:" + nIdAppointment );
+            if ( _bDown )
+            {
+                throw new ElasticClientException( "down", new ConnectException( "down" ) );
+            }
         }
 
         @Override
@@ -133,6 +155,33 @@ public class IndexingAppointmentServiceDeletionTest
         service.deleteAppointmentAndHistory( null, null, ID_APPOINTMENT );
 
         assertEquals( List.of( "appointment-delete:" + ID_APPOINTMENT, "history-delete:" + ID_APPOINTMENT ), service._listOperations );
+    }
+
+    /**
+     * When Elasticsearch does not answer to the removal of the appointment, the removal of its history does not wait for a second timeout
+     */
+    @Test
+    public void testOnlyOneCallDuringAnOutage( )
+    {
+        Runnable wakeUp = AppointmentIndexLog._wakeUp;
+        AppointmentIndexLog._wakeUp = ( ) -> { };
+        try
+        {
+            RecordingService service = new RecordingService( );
+            service._bDown = true;
+
+            service.deleteAppointmentAndHistory( null, null, ID_APPOINTMENT );
+            assertEquals( List.of( "appointment-delete:" + ID_APPOINTMENT ), service._listOperations );
+
+            service._bDown = false;
+            service.deleteAppointmentAndHistory( null, null, ID_APPOINTMENT );
+            assertEquals( "history-delete:" + ID_APPOINTMENT, service.lastHistoryOperation( ) );
+        }
+        finally
+        {
+            AppointmentIndexLog.answered( AppointmentIndexLog.Operation.APPOINTMENT_REMOVAL );
+            AppointmentIndexLog._wakeUp = wakeUp;
+        }
     }
 
     /**
