@@ -68,6 +68,12 @@ public class IndexingSlotServiceFormDeletionTest
         private int _nConflictingDeletions;
 
         @Override
+        public AppointmentFormDTO readForm( int nIdForm )
+        {
+            return form( );
+        }
+
+        @Override
         public void reindex( DataSource dataSource, AppointmentFormDTO apptFormDTO, StringBuilder sbuilderLogs )
         {
             // the slots of the form have been read; the form is removed before they are written

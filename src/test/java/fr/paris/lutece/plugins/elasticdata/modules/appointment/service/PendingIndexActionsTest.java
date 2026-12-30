@@ -161,6 +161,12 @@ public class PendingIndexActionsTest
         private Runnable _during = ( ) -> { };
 
         @Override
+        public AppointmentFormDTO readForm( int nIdForm )
+        {
+            return form( );
+        }
+
+        @Override
         public void reindex( DataSource dataSource, AppointmentFormDTO form, StringBuilder logs ) throws ElasticClientException
         {
             call( "write " + form.getIdForm( ) );

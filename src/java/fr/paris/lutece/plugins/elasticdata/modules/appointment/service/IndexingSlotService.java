@@ -95,7 +95,8 @@ public class IndexingSlotService
     }
 
     /**
-     * Index the form and the slots in elastic-searche
+     * Index the form and the slots in elastic-searche. The form is read again at each pass, once its action is known : it may have changed since the caller read
+     * it.
      * 
      * @param dataSource
      *            the data source
@@ -122,7 +123,13 @@ public class IndexingSlotService
                 {
                     Map<String, Integer> mapVersions = PendingIndexActions
                             .beginVersions( List.of( PendingIndexActions.key( PendingIndexActions.FORM, apptFormDTO.getIdForm( ) ) ) );
-                    _formSlotsIndex.reindex( dataSource, apptFormDTO, sbuilderLogs );
+                    AppointmentFormDTO currentForm = _formSlotsIndex.readForm( apptFormDTO.getIdForm( ) );
+                    if ( currentForm == null )
+                    {
+                        // removed meanwhile : its slots are deleted below
+                        break;
+                    }
+                    _formSlotsIndex.reindex( dataSource, currentForm, sbuilderLogs );
                     bWakeUp = PendingIndexActions.doneReindexing( mapVersions );
                     AppointmentIndexLog.answered( Operation.SLOT_WRITE );
                 }
@@ -177,7 +184,7 @@ public class IndexingSlotService
     }
 
     /**
-     * Index the form and the slots in elastic-searche
+     * Index the form and the slots in elastic-searche. The form is read again once its action is known : it may have changed since the caller read it.
      * 
      * @param dataSource
      *            the data source
@@ -197,7 +204,13 @@ public class IndexingSlotService
         {
             Map<String, Integer> mapVersions = PendingIndexActions
                     .beginVersions( List.of( PendingIndexActions.key( PendingIndexActions.RANGE, apptFormDTO.getIdForm( ), startingDate, endingDate ) ) );
-            _formSlotsIndex.reindexRange( dataSource, apptFormDTO, startingDate, endingDate, sbuilderLogs );
+            AppointmentFormDTO currentForm = _formSlotsIndex.readForm( apptFormDTO.getIdForm( ) );
+            if ( currentForm == null )
+            {
+                // removed meanwhile : its slots are deleted below, and the daemon removes the action
+                return;
+            }
+            _formSlotsIndex.reindexRange( dataSource, currentForm, startingDate, endingDate, sbuilderLogs );
             bWakeUp = PendingIndexActions.doneReindexing( mapVersions );
             AppointmentIndexLog.answered( Operation.SLOT_WRITE );
         }
@@ -592,6 +605,18 @@ public class IndexingSlotService
      */
     interface FormSlotsIndex
     {
+        /**
+         * Read a form
+         *
+         * @param nIdForm
+         *            the form id
+         * @return the form, null if it no longer exists
+         */
+        default AppointmentFormDTO readForm( int nIdForm )
+        {
+            return FormService.buildAppointmentFormWithoutReservationRule( nIdForm );
+        }
+
         /**
          * Replace the documents of the form by its current slots
          *

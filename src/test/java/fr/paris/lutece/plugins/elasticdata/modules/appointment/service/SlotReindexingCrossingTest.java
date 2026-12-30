@@ -122,6 +122,12 @@ public class SlotReindexingCrossingTest
         private int _nMaxDepth;
 
         @Override
+        public AppointmentFormDTO readForm( int nIdForm )
+        {
+            return form( );
+        }
+
+        @Override
         public void reindex( DataSource dataSource, AppointmentFormDTO form, StringBuilder logs ) throws ElasticClientException
         {
             replace( "form" );
