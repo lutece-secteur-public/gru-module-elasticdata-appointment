@@ -83,6 +83,8 @@ public class PendingIndexActionsTest
         private int _nLastId;
         private boolean _bBroken;
         private boolean _bRefuses;
+        private int _nListFailures;
+        private int _nLists;
 
         @Override
         public IndexerAction find( String strKey )
@@ -115,7 +117,31 @@ public class PendingIndexActionsTest
         @Override
         public List<IndexerAction> list( )
         {
+            check( );
+            _nLists++;
+            if ( _nListFailures > 0 )
+            {
+                _nListFailures--;
+                throw new IllegalStateException( "not now" );
+            }
             return new ArrayList<>( _map.values( ) );
+        }
+
+        /** The next readings of the list fail */
+        void failLists( int nFailures )
+        {
+            _nListFailures = nFailures;
+        }
+
+        /** @return how many times the whole queue was read */
+        int getListCount( )
+        {
+            return _nLists;
+        }
+
+        void setBroken( boolean bBroken )
+        {
+            _bBroken = bBroken;
         }
 
         private void check( )

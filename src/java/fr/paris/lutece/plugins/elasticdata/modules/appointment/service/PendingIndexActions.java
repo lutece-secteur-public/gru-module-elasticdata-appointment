@@ -35,9 +35,11 @@ package fr.paris.lutece.plugins.elasticdata.modules.appointment.service;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -56,6 +58,10 @@ import fr.paris.lutece.portal.service.util.RepeatedErrorLog;
  *
  * For an appointment, this id is also the version of the update, shared by all the instances. An indexing whose action was replaced or removed before its end
  * may have written older data after another instance wrote newer ones : its update is recorded again, and done again from the current data.
+ *
+ * It is the same for the reindexing of the slots of a form, whole or between two dates : a new request on the form gives a new id to its other reindexings. A
+ * reservation does not, a form often reserved would be indexed without end : the slot is written, and its action stays in the queue until no reindexing of its
+ * form, which may have read the slot before the reservation, is pending any more. The slot alone is then written again.
  */
 public final class PendingIndexActions
 {
@@ -224,27 +230,7 @@ public final class PendingIndexActions
         try
         {
             renewRelated( strKey );
-            for ( int i = 0; i < RECORD_ATTEMPTS; i++ )
-            {
-                IndexerAction action = _queue.find( strKey );
-                if ( action != null )
-                {
-                    _queue.remove( action.getId( ) );
-                }
-                if ( _queue.add( strKey ) )
-                {
-                    REPEATED_ERRORS.end( KEY_QUEUE );
-                    return;
-                }
-                // another request on the same resource was recorded at the same time, maybe already read by its indexing
-            }
-            if ( _queue.find( strKey ) == null )
-            {
-                REPEATED_ERRORS.errorWithoutException( KEY_QUEUE, "The update " + strKey
-                        + " of the appointment indexes is not in the queue: it is not tried again if it fails" );
-                return;
-            }
-            LOGGER.debug( "The update {} is already in the queue", strKey );
+            replace( strKey );
         }
         catch( RuntimeException e )
         {
@@ -253,8 +239,39 @@ public final class PendingIndexActions
     }
 
     /**
+     * Gives a new action to a resource
+     *
+     * @param strKey
+     *            the key of the resource
+     */
+    private static void replace( String strKey )
+    {
+        for ( int i = 0; i < RECORD_ATTEMPTS; i++ )
+        {
+            IndexerAction action = _queue.find( strKey );
+            if ( action != null )
+            {
+                _queue.remove( action.getId( ) );
+            }
+            if ( _queue.add( strKey ) )
+            {
+                REPEATED_ERRORS.end( KEY_QUEUE );
+                return;
+            }
+            // another request on the same resource was recorded at the same time, maybe already read by its indexing
+        }
+        if ( _queue.find( strKey ) == null )
+        {
+            REPEATED_ERRORS.errorWithoutException( KEY_QUEUE, "The update " + strKey
+                    + " of the appointment indexes is not in the queue: it is not tried again if it fails" );
+            return;
+        }
+        LOGGER.debug( "The update {} is already in the queue", strKey );
+    }
+
+    /**
      * The updates of an appointment and of its history write the same document : a request on one of them gives a new id to the action of the other, so that an
-     * indexing in progress sees that its data may be old.
+     * indexing in progress sees that its data may be old. It is the same for the reindexings of a form.
      *
      * @param strKey
      *            the key of the resource
@@ -272,11 +289,35 @@ public final class PendingIndexActions
                 _queue.add( strRelated );
             }
         }
+        else
+            if ( FORM.equals( parts [0] ) || RANGE.equals( parts [0] ) )
+            {
+                for ( IndexerAction related : _queue.list( ) )
+                {
+                    if ( !strKey.equals( related.getIdResource( ) ) && isReindexing( related, parts [1] ) )
+                    {
+                        _queue.remove( related.getId( ) );
+                        _queue.add( related.getIdResource( ) );
+                    }
+                }
+            }
     }
 
     /**
-     * Reads the actions of appointments that an indexing will do, and creates the ones already removed by another indexing : without an id, the end of this
-     * indexing could not know that its data are old. To be called before the data are read.
+     * @param action
+     *            an action
+     * @param idForm
+     *            the id of a form
+     * @return whether the action indexes again the slots of this form, all of them or those of a range
+     */
+    private static boolean isReindexing( IndexerAction action, Object idForm )
+    {
+        // with the separator : the form 1 is not the form 12
+        return action.getIdResource( ).equals( key( FORM, idForm ) ) || action.getIdResource( ).startsWith( key( RANGE, idForm ) + SEPARATOR );
+    }
+
+    /**
+     * Reads the actions of appointments that an indexing will do, see {@link #beginVersions(Collection)}
      *
      * @param strType
      *            {@link #APPOINTMENT} or {@link #HISTORY}
@@ -286,12 +327,26 @@ public final class PendingIndexActions
      */
     static Map<String, Integer> beginVersions( String strType, Collection<Integer> listIdAppointment )
     {
+        List<String> listKeys = new ArrayList<>( );
+        listIdAppointment.forEach( nIdAppointment -> listKeys.add( key( strType, nIdAppointment ) ) );
+        return beginVersions( listKeys );
+    }
+
+    /**
+     * Reads the actions that an indexing will do, and creates the ones already removed by another indexing : without an id, the end of this indexing could not
+     * know that its data are old. To be called before the data are read.
+     *
+     * @param listKeys
+     *            the keys of the resources
+     * @return the id of the action of each key, for {@link #doneVersions(Map)} or {@link #doneReindexing(Map)}
+     */
+    static Map<String, Integer> beginVersions( Collection<String> listKeys )
+    {
         Map<String, Integer> mapVersions = new LinkedHashMap<>( );
         try
         {
-            for ( Integer nIdAppointment : listIdAppointment )
+            for ( String strKey : listKeys )
             {
-                String strKey = key( strType, nIdAppointment );
                 IndexerAction action = _queue.find( strKey );
                 if ( action == null )
                 {
@@ -320,6 +375,47 @@ public final class PendingIndexActions
      */
     static void doneVersions( Map<String, Integer> mapVersions )
     {
+        if ( endVersions( mapVersions ) && !AppointmentIndexReplayService.isReplaying( ) )
+        {
+            // the daemon does not wake itself up : two instances could go on replacing the actions of each other
+            AppointmentIndexLog._wakeUp.run( );
+        }
+    }
+
+    /**
+     * Ends a reindexing of the slots of a form that succeeded, as {@link #doneVersions(Map)} does. The slots written meanwhile are still in the queue.
+     *
+     * @param mapVersions
+     *            the ids given by {@link #beginVersions(Collection)}
+     * @return whether the caller must wake up the daemon, once it has released its lock. The daemon may then wake itself up : each time, a reindexing has left
+     *         the queue.
+     */
+    static boolean doneReindexing( Map<String, Integer> mapVersions )
+    {
+        if ( endVersions( mapVersions ) )
+        {
+            return !AppointmentIndexReplayService.isReplaying( );
+        }
+        try
+        {
+            return _queue.list( ).stream( ).anyMatch( action -> action.getIdResource( ).startsWith( SLOT + SEPARATOR ) );
+        }
+        catch( RuntimeException e )
+        {
+            queueFailed( e );
+            return false;
+        }
+    }
+
+    /**
+     * Removes the actions of an indexing that succeeded, and records again the updates whose action is no longer the one read at the beginning
+     *
+     * @param mapVersions
+     *            the ids of the actions
+     * @return true if an update is recorded again
+     */
+    private static boolean endVersions( Map<String, Integer> mapVersions )
+    {
         boolean bCrossed = false;
         try
         {
@@ -332,7 +428,15 @@ public final class PendingIndexActions
                 else
                 {
                     LOGGER.debug( "The update {} of the index crossed a newer one, it is done again", version.getKey( ) );
-                    record( version.getKey( ) );
+                    if ( version.getKey( ).startsWith( FORM + SEPARATOR ) || version.getKey( ).startsWith( RANGE + SEPARATOR ) )
+                    {
+                        // not a new request : the other reindexings of the form keep their ids, or they would go on crossing each other
+                        replace( version.getKey( ) );
+                    }
+                    else
+                    {
+                        record( version.getKey( ) );
+                    }
                     bCrossed = true;
                 }
             }
@@ -341,11 +445,80 @@ public final class PendingIndexActions
         {
             queueFailed( e );
         }
-        if ( bCrossed && !AppointmentIndexReplayService.isReplaying( ) )
+        return bCrossed;
+    }
+
+    /**
+     * Finds the forms whose slots are being indexed again, or will be, on any instance
+     *
+     * @param collIdForm
+     *            the ids of the forms to look for
+     * @return the ones that have a pending reindexing, of all their slots or of a range ; all of them when the queue cannot be read : a slot is then written
+     *         once more, but no change is lost
+     */
+    static Set<Integer> findReindexedForms( Collection<Integer> collIdForm )
+    {
+        Set<Integer> setReindexed = new HashSet<>( );
+        try
         {
-            // the daemon does not wake itself up : two instances could go on replacing the actions of each other
-            AppointmentIndexLog._wakeUp.run( );
+            for ( IndexerAction action : _queue.list( ) )
+            {
+                collIdForm.stream( ).filter( nIdForm -> isReindexing( action, nIdForm ) ).forEach( setReindexed::add );
+            }
         }
+        catch( RuntimeException e )
+        {
+            queueFailed( e );
+            setReindexed.addAll( collIdForm );
+        }
+        return setReindexed;
+    }
+
+    /**
+     * Ends an indexing of slots that succeeded : removes their actions, except those of the slots that a reindexing of their form may overwrite with older data.
+     * To be called after the write : the action of a reindexing is missing for a moment when a new request replaces it.
+     *
+     * @param listIds
+     *            the ids given by {@link #begin(Collection)}
+     * @param mapIdForm
+     *            the id of the form of each slot written
+     * @param setReindexed
+     *            the forms found by {@link #findReindexedForms(Collection)} between the reading of the slots and their write
+     * @return whether the caller must wake up the daemon : a reindexing ended before the write of the slots, its end does not do them again
+     */
+    static boolean doneSlots( Collection<Integer> listIds, Map<Integer, Integer> mapIdForm, Set<Integer> setReindexed )
+    {
+        Set<Integer> setStillReindexed = findReindexedForms( new HashSet<>( mapIdForm.values( ) ) );
+        Set<Integer> setDone = new HashSet<>( listIds );
+        boolean bEnded = false;
+        try
+        {
+            for ( Map.Entry<Integer, Integer> slot : mapIdForm.entrySet( ) )
+            {
+                boolean bStillReindexed = setStillReindexed.contains( slot.getValue( ) );
+                if ( bStillReindexed || setReindexed.contains( slot.getValue( ) ) )
+                {
+                    String strKey = key( SLOT, slot.getKey( ) );
+                    IndexerAction action = _queue.find( strKey );
+                    if ( action == null )
+                    {
+                        _queue.add( strKey );
+                    }
+                    else
+                    {
+                        setDone.remove( action.getId( ) );
+                    }
+                    bEnded |= !bStillReindexed;
+                }
+            }
+        }
+        catch( RuntimeException e )
+        {
+            queueFailed( e );
+            return false;
+        }
+        done( setDone );
+        return bEnded && !AppointmentIndexReplayService.isReplaying( );
     }
 
     /**

@@ -44,6 +44,8 @@ import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+
 import fr.paris.lutece.plugins.libraryelastic.util.ElasticClientException;
 import fr.paris.lutece.portal.service.daemon.AppDaemonService;
 import fr.paris.lutece.portal.service.util.RepeatedErrorLog;
@@ -59,6 +61,7 @@ final class AppointmentIndexLog
     private static final RepeatedErrorLog REPEATED_ERRORS = new RepeatedErrorLog( LOGGER );
     private static final String KEY_OUTAGE = "appointment.elastic.outage";
     private static final String KEY_REFUSED = "appointment.elastic.refused.";
+    private static final String KEY_DOCUMENT = "appointment.elastic.document.";
     private static final String REPAIR = "it stays in the queue and is tried again";
     /** Elasticsearch is not called again by the events during this time after an outage is noticed, the updates only go to the queue */
     private static final long PAUSE_NANOS = TimeUnit.SECONDS.toNanos( 30 );
@@ -101,7 +104,7 @@ final class AppointmentIndexLog
     {
         FAILURES.incrementAndGet( );
         int nStatus = status( e );
-        String strReason = nStatus > 0 ? "status " + nStatus : RepeatedErrorLog.describe( e );
+        String strReason = reason( e );
         LOGGER.debug( "Failed write in Elasticsearch: {}", strWhat, e );
 
         if ( isOutage( e ) )
@@ -120,8 +123,33 @@ final class AppointmentIndexLog
             }
             else
             {
-                LOGGER.error( "Error indexing in Elasticsearch ({}) : {} not updated in the index, {}", strReason, strWhat, REPAIR );
+                // for instance a document that cannot be written in JSON : it fails at each run of the daemon
+                REPEATED_ERRORS.errorWithoutException( KEY_DOCUMENT + operation, "Error indexing in Elasticsearch (" + strReason + ") : " + strWhat
+                        + " not updated in the index, " + REPAIR, e );
             }
+    }
+
+    /**
+     * Tells that the daemon did all the updates of a run : the next error that is neither an outage nor a refusal is written at once. The success of another
+     * document does not tell it.
+     */
+    static void endDocumentErrors( )
+    {
+        for ( Operation operation : Operation.values( ) )
+        {
+            REPEATED_ERRORS.end( KEY_DOCUMENT + operation );
+        }
+    }
+
+    /**
+     * @param e
+     *            an error of the client of Elasticsearch
+     * @return its cause for a line of the log : the HTTP status, or else the class and the place
+     */
+    static String reason( ElasticClientException e )
+    {
+        int nStatus = status( e );
+        return nStatus > 0 ? "status " + nStatus : RepeatedErrorLog.describe( e );
     }
 
     /**
@@ -141,7 +169,8 @@ final class AppointmentIndexLog
     }
 
     /**
-     * Tells that Elasticsearch did an operation: the outage is over, and the refusals of this operation
+     * Tells that Elasticsearch did an operation: the outage is over, and the refusals of this operation. The daemon does not wake itself up here : as long as the
+     * reindexing of a form is refused, its slots are written at each run, and each run would start another one.
      *
      * @param operation
      *            the operation
@@ -162,7 +191,7 @@ final class AppointmentIndexLog
         {
             LOGGER.info( "Elasticsearch answers again after {} failed write(s) on this instance, the pending updates of the appointment index are done now", lCount );
         }
-        if ( bOutage || lCount > 0 )
+        if ( ( bOutage || lCount > 0 ) && !AppointmentIndexReplayService.isReplaying( ) )
         {
             _wakeUp.run( );
         }
@@ -182,12 +211,14 @@ final class AppointmentIndexLog
     /**
      * @param e
      *            the failure of a call
-     * @return whether Elasticsearch cannot be reached : another call would wait for its timeout too
+     * @return whether Elasticsearch cannot be reached : another call would wait for its timeout too. A document that cannot be written in JSON is not an outage,
+     *         although its error is an IOException.
      */
     static boolean isOutage( ElasticClientException e )
     {
         int nStatus = status( e );
-        return GATEWAY_STATUS.contains( nStatus ) || ( nStatus == 0 && ExceptionUtils.indexOfType( e, IOException.class ) >= 0 );
+        return GATEWAY_STATUS.contains( nStatus ) || ( nStatus == 0 && ExceptionUtils.indexOfType( e, IOException.class ) >= 0
+                && ExceptionUtils.indexOfType( e, JsonProcessingException.class ) < 0 );
     }
 
     /** @return the number of failed writes of this instance */

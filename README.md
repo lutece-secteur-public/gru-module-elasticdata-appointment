@@ -22,7 +22,11 @@ The pending updates are shown in the back office screen of plugin-elasticdata un
 
 On a site with several instances, the daemon may run on each of them: an update reads the current data of the appointment again, so doing it twice gives the same index.
 
-When two instances update the same appointment at the same time, the older data may be written last. Each update of an appointment has a number, given by the table of the queue that the instances share: after its write, an instance checks that its number is still the last one, and otherwise does the update again with the current data. This check is done for the appointments and their history, not for the slots.
+When two instances update the same appointment at the same time, the older data may be written last. Each update of an appointment has a number, given by the table of the queue that the instances share: after its write, an instance checks that its number is still the last one, and otherwise does the update again with the current data. This check is done for the appointments and their history, and for the reindexings of the slots of a form, whole or between two dates. It is not done between two updates of the same slot on two instances.
+
+A slot may be reserved while the slots of its form are indexed again, for instance after the activation of the form. The reservation does not start the reindexing of the form again: the slot is written at once, its update stays in the queue, and the daemon writes this slot again when the reindexing ends. Until then, the index may show the places left before the reservation.
 
 * The update done again is usually started at once. When the daemons of two instances do the same update at the same time, one of them records it again for the next run: after a long outage, the queue may need several runs to be empty.
 * An instance killed between a late write and this check leaves the older data in the index, until the next change of the appointment or the next full indexing.
+* As long as the reindexing of a form fails, the updates of its slots stay in the queue, and their number grows with the reservations. Each run of the daemon writes these slots again.
+* The full indexing of plugin-elasticdata does not use this queue: a slot reserved while it runs may keep its old number of places in the index, until its next change.

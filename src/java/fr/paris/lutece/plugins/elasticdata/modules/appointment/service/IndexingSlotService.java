@@ -73,11 +73,14 @@ public class IndexingSlotService
 {
 
     private static final Logger LOGGER = LogManager.getLogger( );
-    private static final int _nBatchSize = 100;
+    static final int _nBatchSize = 100;
     private static ConcurrentMap<Integer, AtomicBoolean> _lockIndexerIsRuning = new ConcurrentHashMap<>( );
     private static ConcurrentMap<Integer, AtomicBoolean> _lockIndexToLunch = new ConcurrentHashMap<>( );
     private static AtomicBoolean _bIndexIsRunning = new AtomicBoolean( false );
-    private static Queue<Integer> _queueSlotToIndex = new ConcurrentLinkedQueue<>( );
+    /** the daemon found the lock of the slots taken : it is woken up when the lock is released */
+    private static AtomicBoolean _bDaemonWaits = new AtomicBoolean( false );
+    // the slots received while others are indexed (replaced by a test double in the unit tests)
+    static Queue<Integer> _queueSlotToIndex = new ConcurrentLinkedQueue<>( );
     // writes of the slots of a form in the index (replaced by a test double in the unit tests)
     static FormSlotsIndex _formSlotsIndex = new ElasticFormSlotsIndex( );
     // forms removed while their reindexing was running: their slots are deleted when that reindexing ends
@@ -112,13 +115,15 @@ public class IndexingSlotService
         if ( bIndexIsRunning.compareAndSet( false, true ) )
         {
             StringBuilder sbuilderLogs = new StringBuilder( );
+            boolean bWakeUp = false;
             try
             {
                 while ( bIndexToLunch.compareAndSet( true, false ) )
                 {
-                    List<Integer> listActions = PendingIndexActions.begin( List.of( PendingIndexActions.key( PendingIndexActions.FORM, apptFormDTO.getIdForm( ) ) ) );
+                    Map<String, Integer> mapVersions = PendingIndexActions
+                            .beginVersions( List.of( PendingIndexActions.key( PendingIndexActions.FORM, apptFormDTO.getIdForm( ) ) ) );
                     _formSlotsIndex.reindex( dataSource, apptFormDTO, sbuilderLogs );
-                    PendingIndexActions.done( listActions );
+                    bWakeUp = PendingIndexActions.doneReindexing( mapVersions );
                     AppointmentIndexLog.answered( Operation.SLOT_WRITE );
                 }
 
@@ -135,8 +140,23 @@ public class IndexingSlotService
                 processFormDeletion( dataSource, apptFormDTO.getIdForm( ) );
                 deleteSlotsOfRemovedForm( dataSource, apptFormDTO.getIdForm( ) );
             }
+            wakeUp( bWakeUp );
         }
 
+    }
+
+    /**
+     * Wake up the daemon that does the pending updates
+     *
+     * @param bNeeded
+     *            false to do nothing
+     */
+    private static void wakeUp( boolean bNeeded )
+    {
+        if ( bNeeded )
+        {
+            AppointmentIndexLog._wakeUp.run( );
+        }
     }
 
     /**
@@ -172,25 +192,13 @@ public class IndexingSlotService
             return;
         }
         StringBuilder sbuilderLogs = new StringBuilder( );
+        boolean bWakeUp = false;
         try
         {
-            List<Integer> listActions = PendingIndexActions
-                    .begin( List.of( PendingIndexActions.key( PendingIndexActions.RANGE, apptFormDTO.getIdForm( ), startingDate, endingDate ) ) );
-            Collection<DataObject> collResult = new ArrayList<>( );
-            Category category = CategoryHome.findByPrimaryKey( apptFormDTO.getIdCategory( ) );
-            List<Slot> listSlots = SlotService.buildListSlot( apptFormDTO.getIdForm( ), WeekDefinitionService.findAllWeekDefinition( apptFormDTO.getIdForm( ) ),
-                    startingDate, endingDate );
-
-            for ( Slot appointmentSlot : listSlots )
-            {
-                collResult.add( new AppointmentSlotDataObject( apptFormDTO, appointmentSlot, AppointmentSlotUtil.INSTANCE_NAME, category ) );
-            }
-
-            String strQuery = AppointmentSlotUtil.buildQueryDateRange( apptFormDTO.getIdForm( ),
-                    Timestamp.valueOf( startingDate.atStartOfDay( ) ).getTime( ), Timestamp.valueOf( endingDate.atTime( LocalTime.MAX ) ).getTime( ) );
-            replaceDocuments( apptFormDTO.getIdForm( ), ( ) -> DataSourceService.deleteByQuery( dataSource, strQuery ),
-                    ( ) -> DataSourceService.processIncrementalIndexing( sbuilderLogs, dataSource, collResult ) );
-            PendingIndexActions.done( listActions );
+            Map<String, Integer> mapVersions = PendingIndexActions
+                    .beginVersions( List.of( PendingIndexActions.key( PendingIndexActions.RANGE, apptFormDTO.getIdForm( ), startingDate, endingDate ) ) );
+            _formSlotsIndex.reindexRange( dataSource, apptFormDTO, startingDate, endingDate, sbuilderLogs );
+            bWakeUp = PendingIndexActions.doneReindexing( mapVersions );
             AppointmentIndexLog.answered( Operation.SLOT_WRITE );
         }
         catch( ElasticClientException e )
@@ -201,6 +209,7 @@ public class IndexingSlotService
         {
             deleteSlotsOfRemovedForm( dataSource, apptFormDTO.getIdForm( ) );
         }
+        wakeUp( bWakeUp );
     }
 
     /**
@@ -233,16 +242,7 @@ public class IndexingSlotService
             }
             finally
             {
-                _bIndexIsRunning.set( false );
-                if ( AppointmentIndexLog.isPaused( ) )
-                {
-                    // the updates stay in the table : each one would wait for its timeout here
-                    _queueSlotToIndex.clear( );
-                }
-                if ( !_queueSlotToIndex.isEmpty( ) )
-                {
-                    indexSlot( _queueSlotToIndex.poll( ), dataSource );
-                }
+                endSlotIndexing( dataSource );
             }
         }
         else
@@ -250,6 +250,78 @@ public class IndexingSlotService
             {
                 _queueSlotToIndex.add( nIdSlot );
             }
+    }
+
+    /**
+     * Index a batch of slots in one request, for the daemon : Elasticsearch and the queue are called once for all of them. When another thread indexes slots,
+     * nothing is done : given to this thread, the slots would be done one by one. The daemon is woken up when this thread ends.
+     *
+     * @param listIdSlot
+     *            the ids of the slots
+     * @param dataSource
+     *            the data source
+     * @return false if another thread indexes slots
+     * @throws ElasticClientException
+     *             if the request fails : it does not tell which slot is refused. Only an outage is already logged.
+     */
+    static boolean indexSlots( List<Integer> listIdSlot, DataSource dataSource ) throws ElasticClientException
+    {
+        if ( !_bIndexIsRunning.compareAndSet( false, true ) )
+        {
+            _bDaemonWaits.set( true );
+            // tried again : the lock may have been released before the line above
+            if ( !_bIndexIsRunning.compareAndSet( false, true ) )
+            {
+                return false;
+            }
+            _bDaemonWaits.set( false );
+        }
+        try
+        {
+            indexListSlot( listIdSlot, dataSource );
+            return true;
+        }
+        catch( ElasticClientException e )
+        {
+            if ( AppointmentIndexLog.isOutage( e ) )
+            {
+                AppointmentIndexLog.failed( Operation.SLOT_WRITE, listIdSlot.size( ) + " slot(s)", e );
+            }
+            throw e;
+        }
+        finally
+        {
+            endSlotIndexing( dataSource );
+        }
+    }
+
+    /**
+     * Release the lock of the indexing of the slots, then index the slots received meanwhile. The daemon that waits is woken up after the last one : before, it
+     * would find the lock taken again.
+     *
+     * @param dataSource
+     *            the data source
+     */
+    private static void endSlotIndexing( DataSource dataSource )
+    {
+        _bIndexIsRunning.set( false );
+        boolean bPaused = AppointmentIndexLog.isPaused( );
+        if ( bPaused )
+        {
+            // the updates stay in the table : each one would wait for its timeout here
+            _queueSlotToIndex.clear( );
+        }
+        // null when another thread has emptied the queue
+        Integer nNext = _queueSlotToIndex.poll( );
+        if ( nNext != null )
+        {
+            indexSlot( nNext, dataSource );
+        }
+        else
+        {
+            // after an outage, the daemon is woken up by the first answer
+            wakeUp( _bDaemonWaits.compareAndSet( true, false ) && !bPaused );
+        }
     }
 
     /**
@@ -378,7 +450,8 @@ public class IndexingSlotService
     }
 
     /**
-     * Index slots. The slots removed meanwhile, or whose form has been removed, are left out.
+     * Index slots. The slots removed meanwhile, or whose form has been removed, are left out. When a reindexing of the form is pending, it may have read the
+     * slot before its change and write it later : the slot is written, but its action stays in the queue to write it again after the reindexing.
      *
      * @param listIdSlot
      *            the ids of the slots
@@ -389,27 +462,29 @@ public class IndexingSlotService
      */
     private static void indexListSlot( List<Integer> listIdSlot, DataSource dataSource ) throws ElasticClientException
     {
-        Set<Integer> setIdForm = new HashSet<>( );
+        Map<Integer, Integer> mapIdForm = new HashMap<>( );
         List<Integer> listActions = PendingIndexActions
                 .begin( listIdSlot.stream( ).map( nIdSlot -> PendingIndexActions.key( PendingIndexActions.SLOT, nIdSlot ) ).collect( Collectors.toList( ) ) );
-        List<DataObject> listObjects = builAppointmentSlotDataObject( listIdSlot, setIdForm );
+        List<DataObject> listObjects = _formSlotsIndex.readSlots( listIdSlot, mapIdForm );
         if ( listObjects.isEmpty( ) )
         {
             PendingIndexActions.done( listActions );
             return;
         }
-        StringBuilder builder = new StringBuilder( );
+        Set<Integer> setIdForm = new HashSet<>( mapIdForm.values( ) );
+        boolean bWakeUp = false;
         try
         {
-            DataSourceService.processIncrementalIndexing( builder, dataSource, listObjects );
-            PendingIndexActions.done( listActions );
+            Set<Integer> setReindexed = PendingIndexActions.findReindexedForms( setIdForm );
+            _formSlotsIndex.writeSlots( dataSource, listObjects );
+            bWakeUp = PendingIndexActions.doneSlots( listActions, mapIdForm, setReindexed );
             AppointmentIndexLog.answered( Operation.SLOT_WRITE );
         }
         finally
         {
             setIdForm.forEach( nIdForm -> deleteSlotsOfRemovedForm( dataSource, nIdForm ) );
         }
-        LOGGER.debug( builder );
+        wakeUp( bWakeUp );
     }
 
     /**
@@ -417,11 +492,11 @@ public class IndexingSlotService
      * 
      * @param lisIdSlot
      *            the list of id slot
-     * @param setIdForm
-     *            filled with the ids of the forms of the slots
+     * @param mapIdForm
+     *            filled with the id of the form of each slot
      * @return the list of AppointmentSlotDataObject
      */
-    private static List<DataObject> builAppointmentSlotDataObject( List<Integer> lisIdSlot, Set<Integer> setIdForm )
+    private static List<DataObject> builAppointmentSlotDataObject( List<Integer> lisIdSlot, Map<Integer, Integer> mapIdForm )
     {
 
         List<DataObject> collResult = new ArrayList<>( );
@@ -439,7 +514,7 @@ public class IndexingSlotService
             AppointmentFormDTO appointmentForm = mapForm.computeIfAbsent( slot.getIdForm( ), FormService::buildAppointmentFormWithoutReservationRule );
             if ( appointmentForm != null )
             {
-                setIdForm.add( slot.getIdForm( ) );
+                mapIdForm.put( nIdSlot, slot.getIdForm( ) );
                 collResult.add( new AppointmentSlotDataObject( appointmentForm, slot, AppointmentSlotUtil.INSTANCE_NAME,
                         mapCategory.get( appointmentForm.getIdCategory( ) ) ) );
             }
@@ -513,7 +588,7 @@ public class IndexingSlotService
     }
 
     /**
-     * The writes of the slots of a form in the index
+     * The readings of the slots of a form and their writes in the index
      */
     interface FormSlotsIndex
     {
@@ -542,6 +617,72 @@ public class IndexingSlotService
          *             if the deletion fails
          */
         void deleteSlots( DataSource dataSource, int nIdForm ) throws ElasticClientException;
+
+        /**
+         * Replace the documents of the form between two dates by its current slots
+         *
+         * @param dataSource
+         *            the data source
+         * @param apptFormDTO
+         *            the form
+         * @param startingDate
+         *            the first date
+         * @param endingDate
+         *            the last date
+         * @param sbuilderLogs
+         *            the logs
+         * @throws ElasticClientException
+         *             if the indexing fails
+         */
+        default void reindexRange( DataSource dataSource, AppointmentFormDTO apptFormDTO, LocalDate startingDate, LocalDate endingDate,
+                StringBuilder sbuilderLogs ) throws ElasticClientException
+        {
+            Collection<DataObject> collResult = new ArrayList<>( );
+            Category category = CategoryHome.findByPrimaryKey( apptFormDTO.getIdCategory( ) );
+            List<Slot> listSlots = SlotService.buildListSlot( apptFormDTO.getIdForm( ), WeekDefinitionService.findAllWeekDefinition( apptFormDTO.getIdForm( ) ),
+                    startingDate, endingDate );
+
+            for ( Slot appointmentSlot : listSlots )
+            {
+                collResult.add( new AppointmentSlotDataObject( apptFormDTO, appointmentSlot, AppointmentSlotUtil.INSTANCE_NAME, category ) );
+            }
+
+            String strQuery = AppointmentSlotUtil.buildQueryDateRange( apptFormDTO.getIdForm( ),
+                    Timestamp.valueOf( startingDate.atStartOfDay( ) ).getTime( ), Timestamp.valueOf( endingDate.atTime( LocalTime.MAX ) ).getTime( ) );
+            replaceDocuments( apptFormDTO.getIdForm( ), ( ) -> DataSourceService.deleteByQuery( dataSource, strQuery ),
+                    ( ) -> DataSourceService.processIncrementalIndexing( sbuilderLogs, dataSource, collResult ) );
+        }
+
+        /**
+         * Read slots
+         *
+         * @param listIdSlot
+         *            the ids of the slots
+         * @param mapIdForm
+         *            filled with the id of the form of each slot that still exists
+         * @return the documents of the slots that still exist
+         */
+        default List<DataObject> readSlots( List<Integer> listIdSlot, Map<Integer, Integer> mapIdForm )
+        {
+            return builAppointmentSlotDataObject( listIdSlot, mapIdForm );
+        }
+
+        /**
+         * Write the documents of slots
+         *
+         * @param dataSource
+         *            the data source
+         * @param listObjects
+         *            the documents
+         * @throws ElasticClientException
+         *             if the indexing fails
+         */
+        default void writeSlots( DataSource dataSource, List<DataObject> listObjects ) throws ElasticClientException
+        {
+            StringBuilder builder = new StringBuilder( );
+            DataSourceService.processIncrementalIndexing( builder, dataSource, listObjects );
+            LOGGER.debug( builder );
+        }
     }
 
     /**

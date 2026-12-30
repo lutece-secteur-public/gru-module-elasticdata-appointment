@@ -37,6 +37,7 @@ import java.time.LocalDate;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.List;
 
 import org.apache.logging.log4j.LogManager;
@@ -45,6 +46,7 @@ import org.apache.logging.log4j.Logger;
 import fr.paris.lutece.plugins.appointment.service.AppointmentService;
 import fr.paris.lutece.plugins.appointment.service.FormService;
 import fr.paris.lutece.plugins.elasticdata.business.IndexerAction;
+import fr.paris.lutece.plugins.libraryelastic.util.ElasticClientException;
 import fr.paris.lutece.portal.service.util.RepeatedErrorLog;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -52,6 +54,10 @@ import jakarta.inject.Inject;
 /**
  * Does again the updates of the indexes that failed. Each one reads the current data : what no longer exists is removed from the index, so that the order of
  * the updates does not matter, and two instances may do the same one.
+ *
+ * The slots are done by batches : each request on slots reads the whole queue twice, to find the reindexings of their forms. When a batch fails, its slots are
+ * done one by one, once, so that a refused slot does not keep the others in the queue. When another thread already indexes slots, the batches are left for the
+ * next run, which starts as soon as this thread ends.
  */
 @ApplicationScoped
 public class AppointmentIndexReplayService
@@ -59,8 +65,15 @@ public class AppointmentIndexReplayService
     private static final Logger LOGGER = LogManager.getLogger( );
     private static final RepeatedErrorLog REPEATED_ERRORS = new RepeatedErrorLog( LOGGER );
     private static final String KEY_ACTION = "appointment.elastic.action";
+    private static final String KEY_BATCH = "appointment.elastic.batch";
     /** the run stops there : the cause is then probably the same for all, and the next run starts with other updates */
     private static final int MAX_FAILURES = 20;
+
+    /** The result of a batch */
+    private enum BatchResult
+    {
+        DONE, OUTAGE, BUSY, ONE_BY_ONE
+    }
 
     /** the thread that does the pending updates, null when none */
     private static volatile Thread _replaying;
@@ -90,22 +103,46 @@ public class AppointmentIndexReplayService
             return "No pending update";
         }
 
+        boolean bOutageBefore = AppointmentIndexLog.isOutage( );
         // an update always refused must not keep the others behind it
         Collections.shuffle( listActions );
         int nDone = 0;
         int nFailed = 0;
-        for ( IndexerAction action : listActions )
+        boolean bStop = false;
+        boolean bBusy = false;
+        for ( Iterator<List<IndexerAction>> it = splitInBatches( listActions ).iterator( ); it.hasNext( ) && !bStop; )
         {
-            if ( replay( action ) )
+            List<IndexerAction> listBatch = it.next( );
+            boolean bSlots = isSlot( listBatch.get( 0 ) );
+            if ( bBusy && bSlots )
             {
-                nDone += PendingIndexActions.isPending( action.getIdResource( ) ) ? 0 : 1;
+                continue;
             }
-            else
+            BatchResult result = bSlots ? replaySlots( listBatch ) : BatchResult.ONE_BY_ONE;
+            if ( result == BatchResult.BUSY )
+            {
+                bBusy = true;
+                continue;
+            }
+            if ( result == BatchResult.OUTAGE )
             {
                 nFailed++;
-                if ( AppointmentIndexLog.isOutage( ) || nFailed >= MAX_FAILURES )
+                break;
+            }
+            for ( IndexerAction action : listBatch )
+            {
+                if ( result == BatchResult.DONE || replay( action ) )
                 {
-                    break;
+                    nDone += PendingIndexActions.isPending( action.getIdResource( ) ) ? 0 : 1;
+                }
+                else
+                {
+                    nFailed++;
+                    bStop = AppointmentIndexLog.isOutage( ) || nFailed >= MAX_FAILURES;
+                    if ( bStop )
+                    {
+                        break;
+                    }
                 }
             }
         }
@@ -121,10 +158,117 @@ public class AppointmentIndexReplayService
             if ( nDone > 0 )
             {
                 REPEATED_ERRORS.end( KEY_ACTION );
+                if ( !bBusy )
+                {
+                    REPEATED_ERRORS.end( KEY_BATCH );
+                    AppointmentIndexLog.endDocumentErrors( );
+                }
                 LOGGER.info( "{} pending update(s) of the appointment indexes of Elasticsearch processed, after {} failed run(s) on this instance", nDone, _nFailedRuns );
                 _nFailedRuns = 0;
             }
+        if ( bOutageBefore && nFailed == 0 && nPending > 0 )
+        {
+            // the events have only recorded their updates until the first answer of this run
+            AppointmentIndexLog._wakeUp.run( );
+        }
         return nDone + " update(s) done, " + nFailed + " failed, " + nPending + " pending";
+    }
+
+    /**
+     * Groups the slots by batches. Each other update is alone.
+     *
+     * @param listActions
+     *            the actions, in a random order
+     * @return the batches, in a random order
+     */
+    private static List<List<IndexerAction>> splitInBatches( List<IndexerAction> listActions )
+    {
+        List<List<IndexerAction>> listBatches = new ArrayList<>( );
+        List<IndexerAction> listSlots = new ArrayList<>( );
+        for ( IndexerAction action : listActions )
+        {
+            if ( isSlot( action ) )
+            {
+                listSlots.add( action );
+            }
+            else
+            {
+                listBatches.add( List.of( action ) );
+            }
+        }
+        for ( int i = 0; i < listSlots.size( ); i += IndexingSlotService._nBatchSize )
+        {
+            listBatches.add( listSlots.subList( i, Math.min( i + IndexingSlotService._nBatchSize, listSlots.size( ) ) ) );
+        }
+        Collections.shuffle( listBatches );
+        return listBatches;
+    }
+
+    /**
+     * @param action
+     *            an action
+     * @return whether it is the update of a slot, with a key that can be read
+     */
+    private static boolean isSlot( IndexerAction action )
+    {
+        String [ ] key = PendingIndexActions.split( action.getIdResource( ) );
+        return PendingIndexActions.SLOT.equals( key [0] ) && isReadable( key );
+    }
+
+    /**
+     * Does the updates of a batch of slots in one request
+     *
+     * @param listBatch
+     *            the actions of the slots
+     * @return the result : ONE_BY_ONE when the batch failed because of one or more of its slots, that are not known
+     */
+    private BatchResult replaySlots( List<IndexerAction> listBatch )
+    {
+        List<Integer> listIdSlot = new ArrayList<>( );
+        listBatch.forEach( action -> listIdSlot.add( Integer.valueOf( PendingIndexActions.split( action.getIdResource( ) ) [1] ) ) );
+        _replaying = Thread.currentThread( );
+        try
+        {
+            return IndexingSlotService.indexSlots( listIdSlot, _appointmentSlotDataSource ) ? BatchResult.DONE : BatchResult.BUSY;
+        }
+        catch( ElasticClientException e )
+        {
+            if ( AppointmentIndexLog.isOutage( e ) )
+            {
+                return BatchResult.OUTAGE;
+            }
+            batchFailed( listIdSlot.size( ), AppointmentIndexLog.reason( e ), e );
+            return BatchResult.ONE_BY_ONE;
+        }
+        catch( RuntimeException e )
+        {
+            batchFailed( listIdSlot.size( ), RepeatedErrorLog.describe( e ), e );
+            return BatchResult.ONE_BY_ONE;
+        }
+        finally
+        {
+            _replaying = null;
+        }
+    }
+
+    /**
+     * Logs that a batch failed. The failure of a slot alone is logged when it is tried again.
+     *
+     * @param nSlots
+     *            the number of slots
+     * @param strReason
+     *            the reason
+     * @param e
+     *            the error
+     */
+    private static void batchFailed( int nSlots, String strReason, Exception e )
+    {
+        LOGGER.debug( "A batch of {} slots failed", nSlots, e );
+        if ( nSlots > 1 )
+        {
+            REPEATED_ERRORS.warnWithoutException( KEY_BATCH, "A batch of " + nSlots + " slots of the appointment indexes failed (" + strReason
+                    + "), its slots are done one by one", e );
+        }
     }
 
     /**
@@ -203,7 +347,8 @@ public class AppointmentIndexReplayService
                 else
                 {
                     PendingIndexActions.record( PendingIndexActions.key( PendingIndexActions.FORM, nId ) );
-                    PendingIndexActions.done( List.of( action.getId( ) ) );
+                    // read again : the line above gives a new id to the actions of the ranges
+                    PendingIndexActions.done( PendingIndexActions.begin( List.of( action.getIdResource( ) ) ) );
                     IndexingSlotService.deleteSlotsForm( _appointmentSlotDataSource, nId );
                 }
                 break;

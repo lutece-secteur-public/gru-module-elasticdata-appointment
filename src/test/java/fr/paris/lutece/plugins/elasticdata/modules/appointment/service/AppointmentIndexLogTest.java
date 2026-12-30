@@ -79,6 +79,7 @@ public class AppointmentIndexLogTest
         {
             AppointmentIndexLog.answered( operation );
         }
+        AppointmentIndexLog.endDocumentErrors( );
 
         _nWakeUps.set( 0 );
         _logger = (org.apache.logging.log4j.core.Logger) LogManager.getLogger( AppointmentIndexLog.class );
@@ -166,15 +167,22 @@ public class AppointmentIndexLogTest
     }
 
     /**
-     * Any other error is written each time, with its identifier
+     * Any other error is written once by operation until a run of the daemon without failure, even when other documents are written meanwhile
      */
     @Test
-    void testOtherErrorIsWrittenEachTime( )
+    void testOtherErrorIsWrittenOnceUntilARunWithoutFailure( )
     {
         AppointmentIndexLog.failed( Operation.APPOINTMENT_WRITE, "slot 1", new ElasticClientException( CANARY, null ) );
+        AppointmentIndexLog.answered( Operation.APPOINTMENT_WRITE );
         AppointmentIndexLog.failed( Operation.APPOINTMENT_WRITE, "slot 2", new ElasticClientException( CANARY, null ) );
+        assertEquals( 1, _listEvents.size( ) );
+        assertLine( 0, Level.ERROR, "slot 1" );
+
+        AppointmentIndexLog.endDocumentErrors( );
+        AppointmentIndexLog.failed( Operation.APPOINTMENT_WRITE, "slot 3", new ElasticClientException( CANARY, null ) );
         assertEquals( 2, _listEvents.size( ) );
-        assertLine( 1, Level.ERROR, "slot 2" );
+        assertLine( 1, Level.ERROR, "slot 3" );
+        AppointmentIndexLog.endDocumentErrors( );
     }
 
 
