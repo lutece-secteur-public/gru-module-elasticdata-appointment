@@ -37,6 +37,7 @@ import fr.paris.lutece.plugins.elasticdata.modules.appointment.service.Appointme
 import java.sql.Timestamp;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
@@ -515,8 +516,8 @@ public class IndexingAppointmentService
                 for ( Appointment appointment : listAppointment )
                 {
 
-                    List<ResourceHistory> listResourceHistorySorted = resourceHistoryByResource.get( appointment.getIdAppointment( ) ).stream( )
-                            .sorted( Comparator.comparing( ResourceHistory::getCreationDate ) ).collect( Collectors.toList( ) );
+                    List<ResourceHistory> listResourceHistorySorted = sortHistory(
+                            resourceHistoryByResource.get( appointment.getIdAppointment( ) ) );
                     appointmentCreation = appointment.getAppointmentTakenSqlDate( );
                     appointmentPreviousActionCreation = appointmentCreation;
                     appointmentDate = Timestamp.valueOf( AppointmentUtilities.getStartingDateTime( appointment ) );
@@ -603,6 +604,20 @@ public class IndexingAppointmentService
     }
 
     /**
+     * Sort the history of a resource from the first action to the last one. The date has a precision of one second: the id gives the order of
+     * the actions done in the same second.
+     *
+     * @param listResourceHistory
+     *            the history, in any order
+     * @return the sorted history
+     */
+    static List<ResourceHistory> sortHistory( Collection<ResourceHistory> listResourceHistory )
+    {
+        return listResourceHistory.stream( ).sorted( Comparator.comparing( ResourceHistory::getCreationDate ).thenComparingInt( ResourceHistory::getId ) )
+                .collect( Collectors.toList( ) );
+    }
+
+    /**
      * build AppointmentHistoryDataObject objects
      *
      * @param nIdresource
@@ -618,8 +633,7 @@ public class IndexingAppointmentService
         filter.setListIdResources( Arrays.asList( nIdresource ) );
         filter.setResourceType( Appointment.APPOINTMENT_RESOURCE_TYPE );
         filter.setIdWorkflow( form.getIdWorkflow( ) );
-        List<ResourceHistory> listResourceHistory = _resourceHistoryService.getAllHistoryByFilter( filter ).stream( )
-                .sorted( Comparator.comparing( ResourceHistory::getCreationDate ) ).collect( Collectors.toList( ) );
+        List<ResourceHistory> listResourceHistory = sortHistory( _resourceHistoryService.getAllHistoryByFilter( filter ) );
         Timestamp appointmentPreviousActionCreation = appt.getAppointmentTakenSqlDate( );
         Timestamp appointmentDate = Timestamp.valueOf( AppointmentUtilities.getStartingDateTime( appt ) );
         for ( ResourceHistory resourceHistory : listResourceHistory )
